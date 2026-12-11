@@ -320,17 +320,6 @@ def _literal_ip(s: str) -> str:
     if len(addr) == 0:
         return ""
     text: str = format_ip(addr)
-    if len(addr) == 16:
-        mapped: bool = True
-        k: int = 0
-        while k < 10:
-            if addr[k] != 0:
-                mapped = False
-            k += 1
-        if addr[10] != 255 or addr[11] != 255:
-            mapped = False
-        if mapped:
-            text = format_ip(addr[12:16])
     if parts[1] != "":
         return text + "%" + parts[1]
     return text

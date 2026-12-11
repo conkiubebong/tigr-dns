@@ -3,3 +3,6 @@ planning/
 __tgcache__/
 *.exe
 *.zip
+tests/golden/scenarios/gostub
+tests/golden/rust*/target/
+tests/golden/rust_server/target/

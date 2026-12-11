@@ -1,0 +1,8 @@
+[package]
+name = "dnsrustserver"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hickory-proto = "0.26.4"
+critical-section = { version = "1.2.0", features = ["std"] }

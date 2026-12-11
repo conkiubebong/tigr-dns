@@ -94,7 +94,7 @@ def response_ttl_s(msg: Message) -> int:
     return best
 
 
-def _copy_sections(msg: Message, elapsed_s: int) -> Message:
+def _copy_sections(msg: Message, elapsed_s: int, cap_s: int) -> Message:
     out: Message = Message()
     out.id = msg.id
     out.response = True
@@ -108,12 +108,16 @@ def _copy_sections(msg: Message, elapsed_s: int) -> Message:
     for rr in msg.answers:
         c: Record = clone_record(rr)
         c.ttl = rr.ttl - elapsed_s
+        if cap_s >= 0 and c.ttl > cap_s:
+            c.ttl = cap_s
         if c.ttl < 0:
             c.ttl = 0
         out.answers.append(c)
     for rr2 in msg.authority:
         c2: Record = clone_record(rr2)
         c2.ttl = rr2.ttl - elapsed_s
+        if cap_s >= 0 and c2.ttl > cap_s:
+            c2.ttl = cap_s
         if c2.ttl < 0:
             c2.ttl = 0
         out.authority.append(c2)
@@ -122,6 +126,8 @@ def _copy_sections(msg: Message, elapsed_s: int) -> Message:
 
 def cache_put(cache: Cache, key: str, msg: Message, now_ms: int) -> bool:
     """Store a validated response; returns whether it was cached."""
+    if cache.max_entries <= 0:
+        return False
     ttl: int = response_ttl_s(msg)
     if ttl <= 0 and cache.min_ttl_s <= 0:
         return False
@@ -133,7 +139,7 @@ def cache_put(cache: Cache, key: str, msg: Message, now_ms: int) -> bool:
         return False
     if key not in cache.entries and len(cache.entries) >= cache.max_entries:
         _evict(cache, now_ms)
-    cache.entries[key] = CacheEntry(_copy_sections(msg, 0), now_ms, now_ms + ttl * 1000, full_rcode(msg))
+    cache.entries[key] = CacheEntry(_copy_sections(msg, 0, cache.max_ttl_s), now_ms, now_ms + ttl * 1000, full_rcode(msg))
     return True
 
 
@@ -169,4 +175,4 @@ def cache_get(cache: Cache, key: str, now_ms: int) -> CacheHit:
     if elapsed_s < 0:
         elapsed_s = 0
     cache.hits += 1
-    return CacheHit(True, _copy_sections(cache.entries[key].msg, elapsed_s))
+    return CacheHit(True, _copy_sections(cache.entries[key].msg, elapsed_s, -1))

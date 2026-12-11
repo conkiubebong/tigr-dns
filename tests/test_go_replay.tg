@@ -1,0 +1,173 @@
+"""Replay the Go resolver's recorded conversations through the tigr-dns state machine.
+
+tests/golden/transcripts/go_*.txt were recorded by tests/golden/scenarios (the Go
+standard library resolver against a miekg/dns server, in a private network
+namespace). For each lookup the transcript holds every query the Go resolver sent
+and the real reply bytes the server produced. This test runs the same lookup with
+the same resolv.conf and hosts file through `dns.resolver` and requires
+
+  * the same queries in the same order (server, transport, name, type),
+  * byte-identical query packets apart from the random id,
+  * the same addresses or names, or the same kind of error.
+
+Run from the repository root:  daomai run --path . tests/test_go_replay.tg
+"""
+
+import sys
+
+from dns import (
+    Resolver, ResolverConfig, HostsTable, parse_resolv_conf, parse_hosts, Lookup, Action, parse_message, ParseResult,
+    lookup, lookup_host, lookup_addr, next_action, on_datagram, on_stream_message, on_timeout, status_text, is_not_found,
+    ACT_SEND, ACT_DONE, STATUS_SERVFAIL, STATUS_TIMEOUT,
+)
+from dns.config import split_host_port
+from _gold import Counter, read_lines, script_dir
+from _replay import QEvent, key_of, drive
+
+
+class CallRec:
+    """One client call with the queries it caused and Go's outcome."""
+
+    kind: str
+    arg: str
+    events: list[QEvent]
+    ok: bool
+    text: str
+
+    def __init__(self, kind: str, arg: str) -> None:
+        self.kind = kind
+        self.arg = arg
+        self.events = []
+        self.ok = False
+        self.text = ""
+
+
+class Scenario:
+    name: str
+    rc: list[str]
+    hs: list[str]
+    calls: list[CallRec]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.rc = []
+        self.hs = []
+        self.calls = []
+
+
+def load_scenario(path: str) -> Scenario:
+    sc: Scenario = Scenario("")
+    for line in read_lines(path):
+        if line.startswith("scenario "):
+            sc = Scenario(line[9:])
+        elif line.startswith("rc "):
+            sc.rc.append(line[3:])
+        elif line.startswith("hs "):
+            sc.hs.append(line[3:])
+        elif line.startswith("call "):
+            rest: str = line[5:]
+            sp: int = rest.find(" ")
+            sc.calls.append(CallRec(rest[0:sp], rest[sp + 1:]))
+        elif line.startswith("q "):
+            f: list[str] = line.split(" ")
+            n: int = len(sc.calls)
+            sc.calls[n - 1].events.append(QEvent(f[1], f[2], f[3], int(f[4]), f[6], f[7]))
+        elif line.startswith("r "):
+            n2: int = len(sc.calls)
+            sc.calls[n2 - 1].ok = line.startswith("r ok")
+            sc.calls[n2 - 1].text = line[5:]
+            if line.startswith("r err"):
+                sc.calls[n2 - 1].text = line[6:]
+    return sc
+
+
+def sorted_join(items: list[str]) -> str:
+    xs: list[str] = []
+    for s in items:
+        xs.append(s)
+    i: int = 1
+    while i < len(xs):
+        j: int = i
+        while j > 0 and xs[j - 1] > xs[j]:
+            t: str = xs[j - 1]
+            xs[j - 1] = xs[j]
+            xs[j] = t
+            j -= 1
+        i += 1
+    return ",".join(xs)
+
+
+def replay_call(c: Counter, label: str, r: Resolver, call: CallRec) -> None:
+    now: int = 1000
+    lk: Lookup = lookup_host(r, call.arg, now)
+    if call.kind == "txt":
+        lk = lookup(r, call.arg, 16, now)
+    elif call.kind == "mx":
+        lk = lookup(r, call.arg, 15, now)
+    elif call.kind == "addr":
+        lk = lookup_addr(r, call.arg, now)
+    sent: list[str] = drive(c, label, r, lk, call.events, True, now)
+    want: list[str] = []
+    for ev2 in call.events:
+        want.append(key_of(ev2.server, ev2.proto, ev2.qname, ev2.qtype))
+    c.equal_text("\n".join(sent), "\n".join(want), label + ": sequence of queries")
+    c.check(lk.done, label + ": lookup finished")
+    res = lk.result
+    if call.ok:
+        c.equal_int(res.status, 0, label + ": succeeded (" + res.error + ")")
+        if call.kind == "host":
+            c.equal_text(sorted_join(res.addresses), call.text, label + ": addresses")
+        elif call.kind == "addr":
+            c.equal_text(",".join(res.names), call.text, label + ": names")
+        elif call.kind == "txt":
+            parts: list[str] = []
+            total: int = 0
+            for rr in res.records:
+                parts.append("".join(rr.strings))
+            joined: str = "|".join(parts)
+            if len(joined) > 40:
+                joined = str(len(parts)) + " strings, " + str(len(joined)) + " bytes"
+            c.equal_text(joined, call.text, label + ": txt")
+        elif call.kind == "mx":
+            mx: list[str] = []
+            for rr2 in res.records:
+                mx.append(str(rr2.numbers[0]) + " " + rr2.target)
+            c.equal_text(sorted_join(mx), sorted_join(call.text.split(",")), label + ": mx")
+    else:
+        c.check(res.status != 0, label + ": failed like Go (" + call.text + ")")
+        if "no such host" in call.text:
+            c.check(is_not_found(res.status), label + ": not-found status, got " + status_text(res.status))
+        elif "server misbehaving" in call.text:
+            c.check(res.status == STATUS_SERVFAIL and "server misbehaving" in res.error, label + ": server misbehaving, got " + res.error)
+        elif "lame referral" in call.text:
+            c.check(res.status == STATUS_SERVFAIL and "lame referral" in res.error, label + ": lame referral, got " + res.error)
+        elif "i/o timeout" in call.text:
+            c.check(res.status == STATUS_TIMEOUT, label + ": timeout, got " + res.error)
+
+
+def replay_scenario(c: Counter, path: str) -> int:
+    sc: Scenario = load_scenario(path)
+    conf: ResolverConfig = parse_resolv_conf("\n".join(sc.rc) + "\n", "")
+    conf.cache_size = 0
+    conf.edns_size = 1232
+    hosts: HostsTable = parse_hosts("\n".join(sc.hs) + "\n")
+    r: Resolver = Resolver(conf, hosts, 7)
+    n: int = 0
+    for call in sc.calls:
+        replay_call(c, sc.name + "/" + call.kind + " " + call.arg, r, call)
+        n += 1
+    return n
+
+
+def main() -> int:
+    c: Counter = Counter()
+    base: str = script_dir() + "/golden/transcripts/"
+    names: list[str] = ["search_ndots1", "ndots3", "ndots0", "failover", "all_fail", "second_round", "lame_then_answer", "truncation_tcp", "use_vc", "hosts_file", "rotate"]
+    total: int = 0
+    for name in names:
+        total += replay_scenario(c, base + "go_" + name + ".txt")
+    c.check(total >= 45, "replayed " + str(total) + " calls")
+    return c.report("go replay (" + str(total) + " calls)")
+
+
+sys.exit(main())

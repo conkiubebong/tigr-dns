@@ -437,8 +437,6 @@ def on_io_error(r: Resolver, lk: Lookup, now_ms: int) -> None:
 
 def _server_failed(r: Resolver, lk: Lookup, status: int, text: str, now_ms: int) -> None:
     """This server gave no usable answer: next server, next round, or give up on this question."""
-    lk.err_status = status
-    lk.err_text = text
     lk.tries += 1
     if lk.tries >= r.conf.attempts * len(r.conf.servers):
         _question_done(r, lk, status, text, now_ms, False)
@@ -476,7 +474,8 @@ def _question_done(r: Resolver, lk: Lookup, status: int, text: str, now_ms: int,
     st: int = lk.err_status
     if st < 0:
         st = 1
-    _finish(lk, st, "")
+        lk.err_text = "no such host"
+    _finish(lk, st, lk.err_text)
 
 
 def _success(lk: Lookup) -> None:
@@ -491,6 +490,13 @@ def _success(lk: Lookup) -> None:
     if lk.result.ttl_s < 0:
         lk.result.ttl_s = 0
     _finish(lk, 0, "")
+
+
+def _chain_has(chain: list[Record], rr: Record) -> bool:
+    for have in chain:
+        if name_equal(have.name, rr.name) and name_equal(have.target, rr.target):
+            return True
+    return False
 
 
 def _handle_reply(r: Resolver, lk: Lookup, msg: Message, now_ms: int) -> None:
@@ -542,7 +548,8 @@ def _outcome(r: Resolver, lk: Lookup, msg: Message, now_ms: int, cached: bool) -
             cache_put(r.cache, key, msg, now_ms)
         lk.result.canonical = owner
         for c in lk.chain:
-            lk.result.chain.append(clone_record(c))
+            if not _chain_has(lk.result.chain, c):
+                lk.result.chain.append(clone_record(c))
         _question_done(r, lk, 0, "", now_ms, True)
         return
     if not name_equal(owner, lk.qname):

@@ -1,0 +1,97 @@
+"""Replay driver shared by the transcript tests.
+
+A transcript is a list of `QEvent`: a query a real client sent and the exact reply
+bytes a real server returned (`-` when the server stayed silent). `drive` runs a
+tigr-dns `Lookup` to completion by answering each query it emits from the matching
+recorded event, and reports the queries it sent.
+"""
+
+from dns import (
+    Resolver, Lookup, Action, ParseResult, parse_message, next_action, on_datagram, on_stream_message, on_timeout,
+    ACT_SEND, ACT_DONE,
+)
+from dns.config import split_host_port
+from _gold import Counter, hex_to_bytes, bytes_to_hex
+
+
+class QEvent:
+    """One recorded query/reply pair."""
+
+    server: str
+    proto: str
+    qname: str
+    qtype: int
+    qhex: str
+    rhex: str
+    used: bool
+
+    def __init__(self, server: str, proto: str, qname: str, qtype: int, qhex: str, rhex: str) -> None:
+        self.server = server
+        self.proto = proto
+        self.qname = qname
+        self.qtype = qtype
+        self.qhex = qhex
+        self.rhex = rhex
+        self.used = False
+
+
+def key_of(server: str, proto: str, qname: str, qtype: int) -> str:
+    return server + " " + proto + " " + qname.lower() + " " + str(qtype)
+
+
+def host_of(server: str) -> str:
+    return split_host_port(server)[0]
+
+
+def drive(c: Counter, label: str, r: Resolver, lk: Lookup, events: list[QEvent], match_bytes: bool, now0: int) -> list[str]:
+    """Run `lk` against the recorded events; returns the keys of the queries it sent."""
+    now: int = now0
+    sent: list[str] = []
+    guard: int = 0
+    while not lk.done and guard < 200:
+        guard += 1
+        act: Action = next_action(r, lk, now)
+        if act.kind == ACT_DONE:
+            break
+        if act.kind != ACT_SEND:
+            c.check(False, label + ": unexpected wait")
+            break
+        wire: list[int] = act.data
+        if act.tcp:
+            wire = act.data[2:]
+            c.equal_int(len(wire), act.data[0] * 256 + act.data[1], label + ": tcp length prefix")
+        parsed: ParseResult = parse_message(wire)
+        qname: str = parsed.message.questions[0].name
+        qtype: int = parsed.message.questions[0].qtype
+        proto: str = "udp"
+        if act.tcp:
+            proto = "tcp"
+        want_key: str = key_of(host_of(act.server), proto, qname, qtype)
+        sent.append(want_key)
+        qbytes: str = bytes_to_hex(wire[2:])
+        found: bool = False
+        for ev in events:
+            if ev.used or found:
+                continue
+            if key_of(ev.server, ev.proto, ev.qname, ev.qtype) != want_key:
+                continue
+            if match_bytes and ev.qhex[4:] != qbytes:
+                continue
+            ev.used = True
+            found = True
+            if ev.rhex == "-":
+                now = act.deadline_ms
+                on_timeout(r, lk, now)
+            else:
+                reply: list[int] = hex_to_bytes(ev.rhex)
+                reply[0] = wire[0]
+                reply[1] = wire[1]
+                now += 3
+                if act.tcp:
+                    on_stream_message(r, lk, reply, now)
+                else:
+                    on_datagram(r, lk, reply, act.server, now)
+        if not found:
+            c.check(False, label + ": no recorded reply for " + want_key + " " + qbytes)
+            break
+    return sent

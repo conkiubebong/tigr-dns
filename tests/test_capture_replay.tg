@@ -1,0 +1,166 @@
+"""Resolve names from replies captured from a Go (miekg/dns) and a Rust (hickory-proto) server.
+
+tests/golden/transcripts/capture_*.txt hold real replies from two local test servers
+that serve the same zone: the same 17 questions asked three ways (UDP with EDNS0, UDP
+without EDNS0, TCP). The state machine must get the same answers from both servers,
+and must emit exactly the query bytes the capture client sent.
+
+Run from the repository root:  daomai run --path . tests/test_capture_replay.tg
+"""
+
+import sys
+
+from dns import (
+    Resolver, ResolverConfig, HostsTable, Lookup, LookupResult, Message, ParseResult, parse_message, parse_resolv_conf,
+    parse_hosts, lookup, lookup_host, lookup_addr, is_not_found, record_text, full_rcode,
+)
+from _gold import Counter, hex_to_bytes, read_lines, script_dir
+from _replay import QEvent, drive
+
+
+def load_events(path: str) -> list[QEvent]:
+    out: list[QEvent] = []
+    for line in read_lines(path):
+        if line.startswith("q "):
+            f: list[str] = line.split(" ")
+            out.append(QEvent(f[1], f[2], f[3], int(f[4]), f[6], f[7]))
+    return out
+
+
+def new_resolver(edns: int) -> Resolver:
+    conf: ResolverConfig = parse_resolv_conf("nameserver 127.0.0.1\noptions single-request\n", "")
+    conf.cache_size = 0
+    conf.edns_size = edns
+    return Resolver(conf, parse_hosts(""), 11)
+
+
+def addrs(lk: Lookup) -> str:
+    return ",".join(lk.result.addresses)
+
+
+def check_server(c: Counter, label: str, events: list[QEvent], edns: int) -> None:
+    tag: str = label + "/edns" + str(edns)
+    c.check(len(events) == 57, tag + ": 57 captured exchanges")
+
+    r: Resolver = new_resolver(edns)
+    lk: Lookup = lookup_host(r, "www.example.com", 1000)
+    drive(c, tag + " host www", r, lk, events, True, 1000)
+    c.equal_text(addrs(lk), "192.0.2.1,192.0.2.2,2001:db8::1", tag + " www addresses")
+    c.equal_int(lk.result.status, 0, tag + " www status")
+
+    r = new_resolver(edns)
+    lk = lookup_host(r, "WWW.Example.COM", 1000)
+    drive(c, tag + " host WWW", r, lk, events, True, 1000)
+    c.equal_text(addrs(lk), "192.0.2.1,192.0.2.2,2001:db8::1", tag + " mixed case name")
+
+    r = new_resolver(edns)
+    lk = lookup_host(r, "alias.example.com", 1000)
+    drive(c, tag + " host alias", r, lk, events, False, 1000)
+    c.equal_text(addrs(lk), "192.0.2.1,192.0.2.2,2001:db8::1", tag + " alias addresses")
+    c.equal_int(len(lk.result.chain), 1, tag + " alias chain length")
+    c.equal_text(lk.result.canonical, "www.example.com.", tag + " alias canonical name")
+
+    r = new_resolver(edns)
+    lk = lookup_host(r, "chain1.example.com", 1000)
+    drive(c, tag + " host chain1", r, lk, events, False, 1000)
+    c.equal_text(addrs(lk), "192.0.2.1,192.0.2.2,2001:db8::1", tag + " two-step chain addresses")
+    c.equal_int(len(lk.result.chain), 2, tag + " two-step chain length")
+
+    r = new_resolver(edns)
+    lk = lookup_host(r, "only6.example.com", 1000)
+    drive(c, tag + " host only6", r, lk, events, False, 1000)
+    c.equal_text(addrs(lk), "2001:db8::6", tag + " IPv6-only host")
+
+    r = new_resolver(edns)
+    lk = lookup_host(r, "nothere.example.com", 1000)
+    drive(c, tag + " host nothere", r, lk, events, False, 1000)
+    c.check(lk.done and is_not_found(lk.result.status), tag + " NXDOMAIN is reported as not found")
+    c.equal_text(lk.result.error, "no such host", tag + " NXDOMAIN text")
+
+    r = new_resolver(edns)
+    lk = lookup(r, "mx.example.com", 15, 1000)
+    drive(c, tag + " mx", r, lk, events, True, 1000)
+    c.equal_int(len(lk.result.records), 2, tag + " two MX records")
+    c.equal_text(record_text(lk.result.records[0]), "mx.example.com.\t300\tIN\tMX\t10 mail.example.com.", tag + " first MX")
+
+    r = new_resolver(edns)
+    lk = lookup(r, "txt.example.com", 16, 1000)
+    drive(c, tag + " txt", r, lk, events, True, 1000)
+    c.equal_text(record_text(lk.result.records[0]), "txt.example.com.\t300\tIN\tTXT\t\"hello world\" \"second string\"", tag + " TXT text")
+
+    r = new_resolver(edns)
+    lk = lookup_addr(r, "1.2.3.4", 1000)
+    drive(c, tag + " ptr", r, lk, events, True, 1000)
+    c.equal_text(",".join(lk.result.names), "host.example.com.", tag + " PTR name")
+
+    r = new_resolver(edns)
+    lk = lookup_addr(r, "10.9.9.9", 1000)
+    drive(c, tag + " ptr missing", r, lk, events, True, 1000)
+    c.check(is_not_found(lk.result.status), tag + " PTR NXDOMAIN")
+
+    r = new_resolver(edns)
+    lk = lookup(r, "host.corp.example", 1, 1000)
+    drive(c, tag + " A", r, lk, events, True, 1000)
+    c.equal_text(addrs(lk), "10.0.0.1", tag + " plain A lookup")
+
+    if edns > 0:
+        # the 3000 byte TXT set does not fit 1232 bytes: UDP reply has TC, so TCP is used
+        r = new_resolver(edns)
+        lk = lookup(r, "big.example.com", 16, 1000)
+        sent: list[str] = drive(c, tag + " big txt", r, lk, events, False, 1000)
+        c.equal_int(len(sent), 2, tag + " truncated UDP then TCP")
+        c.equal_text(sent[1], "127.0.0.1 tcp big.example.com. 16", tag + " second query is TCP")
+        c.equal_int(len(lk.result.records), 12, tag + " all 12 TXT records arrive over TCP")
+        c.equal_int(len(lk.result.records[0].strings[0]), 250, tag + " TXT string intact")
+
+
+def check_servers_agree(c: Counter, go_events: list[QEvent], rs_events: list[QEvent]) -> None:
+    """Both servers answer the same questions with the same data."""
+    i: int = 0
+    n: int = 0
+    while i < len(go_events) and i < len(rs_events):
+        g: QEvent = go_events[i]
+        s: QEvent = rs_events[i]
+        c.equal_text(g.qname + str(g.qtype) + g.proto, s.qname + str(s.qtype) + s.proto, "event order")
+        gm: ParseResult = parse_message(hex_to_bytes(g.rhex))
+        sm: ParseResult = parse_message(hex_to_bytes(s.rhex))
+        c.equal_text(gm.error, "", "go reply parses: " + g.qname)
+        c.equal_text(sm.error, "", "rust reply parses: " + s.qname)
+        if gm.error == "" and sm.error == "":
+            label: str = g.qname + " " + str(g.qtype) + " " + g.proto + " edns=" + g.qhex[len(g.qhex) - 8:]
+            c.equal_int(full_rcode(gm.message), full_rcode(sm.message), label + " rcode")
+            c.check(gm.message.truncated == sm.message.truncated, label + " TC bit")
+            if gm.message.truncated or sm.message.truncated:
+                # each server cuts a truncated reply differently (Go keeps what fits, hickory keeps nothing)
+                i += 1
+                n += 1
+                continue
+            c.equal_int(len(gm.message.answers), len(sm.message.answers), label + " answer count")
+            j: int = 0
+            while j < len(gm.message.answers) and j < len(sm.message.answers):
+                c.equal_text(record_text(gm.message.answers[j]), record_text(sm.message.answers[j]), label + " answer " + str(j))
+                j += 1
+            c.equal_int(len(gm.message.authority), len(sm.message.authority), label + " authority count")
+            if len(gm.message.authority) > 0 and len(sm.message.authority) > 0:
+                c.equal_text(record_text(gm.message.authority[0]), record_text(sm.message.authority[0]), label + " SOA")
+            n += 1
+        i += 1
+    c.check(n == 57, "compared all 57 exchanges")
+
+
+def main() -> int:
+    c: Counter = Counter()
+    base: str = script_dir() + "/golden/transcripts/"
+    go_events: list[QEvent] = load_events(base + "capture_go_server.txt")
+    rs_events: list[QEvent] = load_events(base + "capture_rust_server.txt")
+    check_server(c, "go-server", go_events, 1232)
+    check_server(c, "rust-server", rs_events, 1232)
+    go_events2: list[QEvent] = load_events(base + "capture_go_server.txt")
+    rs_events2: list[QEvent] = load_events(base + "capture_rust_server.txt")
+    check_server(c, "go-server", go_events2, 0)
+    check_server(c, "rust-server", rs_events2, 0)
+    check_servers_agree(c, load_events(base + "capture_go_server.txt"), load_events(base + "capture_rust_server.txt"))
+    return c.report("captured server replies")
+
+
+sys.exit(main())

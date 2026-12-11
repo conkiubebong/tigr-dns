@@ -1,0 +1,384 @@
+"""Behavior tests of the resolver state machine that need no recorded server.
+
+Run from the repository root:  daomai run --path . tests/test_resolver.tg
+"""
+
+import sys
+
+from dns import (
+    Resolver, ResolverConfig, HostsTable, Lookup, Action, Message, Question, Record, ParseResult, StreamReader,
+    parse_message, pack_message, parse_resolv_conf, parse_hosts, lookup, lookup_host, lookup_addr, next_action,
+    on_datagram, on_stream_message, on_timeout, on_io_error, tcp_frame, a_record, aaaa_record, cname_record,
+    soa_record, ACT_SEND, ACT_WAIT, ACT_DONE, STATUS_OK, STATUS_NXDOMAIN, STATUS_NODATA, STATUS_TIMEOUT,
+    STATUS_SERVFAIL, STATUS_TOO_DEEP, STATUS_INVALID_NAME, is_not_found, full_rcode,
+)
+from _gold import Counter
+
+
+def make_resolver(conf_text: str, edns: int) -> Resolver:
+    conf: ResolverConfig = parse_resolv_conf(conf_text, "")
+    conf.edns_size = edns
+    return Resolver(conf, parse_hosts("127.0.0.1 localhost\n"), 99)
+
+
+def question_of(act: Action) -> Message:
+    wire: list[int] = act.data
+    if act.tcp:
+        wire = act.data[2:]
+    return parse_message(wire).message
+
+
+def reply_to(q: Message, rcode: int, ra: bool) -> Message:
+    m: Message = Message()
+    m.id = q.id
+    m.response = True
+    m.recursion_desired = True
+    m.recursion_available = ra
+    m.rcode = rcode
+    m.questions.append(Question(q.questions[0].name, q.questions[0].qtype, q.questions[0].qclass))
+    return m
+
+
+def bytes_of(m: Message) -> list[int]:
+    return pack_message(m)[1]
+
+
+def test_spoofing(c: Counter) -> None:
+    r: Resolver = make_resolver("nameserver 10.0.0.1\n", 1232)
+    lk: Lookup = lookup(r, "www.example.com.", 1, 0)
+    act: Action = next_action(r, lk, 0)
+    c.equal_int(act.kind, ACT_SEND, "spoof: first action is a send")
+    q: Message = question_of(act)
+    good: Message = reply_to(q, 0, True)
+    good.answers.append(a_record("www.example.com.", 60, "192.0.2.1"))
+    wire: list[int] = bytes_of(good)
+
+    c.check(not on_datagram(r, lk, [1, 2, 3], "10.0.0.1:53", 1), "spoof: garbage ignored")
+    bad_id: Message = reply_to(q, 0, True)
+    bad_id.id = (q.id + 1) % 65536
+    bad_id.answers.append(a_record("www.example.com.", 60, "6.6.6.6"))
+    c.check(not on_datagram(r, lk, bytes_of(bad_id), "10.0.0.1:53", 2), "spoof: wrong id ignored")
+    other_q: Message = reply_to(q, 0, True)
+    other_q.questions = []
+    other_q.questions.append(Question("evil.example.net.", 1, 1))
+    other_q.answers.append(a_record("evil.example.net.", 60, "6.6.6.6"))
+    c.check(not on_datagram(r, lk, bytes_of(other_q), "10.0.0.1:53", 3), "spoof: wrong question ignored")
+    wrong_type: Message = reply_to(q, 0, True)
+    wrong_type.questions = []
+    wrong_type.questions.append(Question("www.example.com.", 28, 1))
+    c.check(not on_datagram(r, lk, bytes_of(wrong_type), "10.0.0.1:53", 4), "spoof: wrong type ignored")
+    c.check(not on_datagram(r, lk, wire, "10.0.0.66:53", 5), "spoof: wrong source address ignored")
+    c.check(not on_datagram(r, lk, wire, "10.0.0.1:5353", 5), "spoof: wrong source port ignored")
+    not_response: Message = reply_to(q, 0, True)
+    not_response.response = False
+    c.check(not on_datagram(r, lk, bytes_of(not_response), "10.0.0.1:53", 6), "spoof: a query is not a reply")
+    c.check(not lk.done, "spoof: lookup still waiting after forgeries")
+    waiting: Action = next_action(r, lk, 10)
+    c.equal_int(waiting.kind, ACT_WAIT, "spoof: next action is to wait")
+    c.check(on_datagram(r, lk, wire, "10.0.0.1:53", 11), "spoof: genuine reply accepted")
+    c.check(lk.done and lk.result.status == STATUS_OK, "spoof: finished OK")
+    c.equal_text(lk.result.addresses[0], "192.0.2.1", "spoof: genuine address used")
+    c.equal_int(lk.result.queries_sent, 1, "spoof: one query on the wire")
+
+
+def test_cname(c: Counter) -> None:
+    # the server returns a CNAME but not its target: the resolver asks for the target itself
+    r: Resolver = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk: Lookup = lookup(r, "a.example.com.", 1, 0)
+    act: Action = next_action(r, lk, 0)
+    q: Message = question_of(act)
+    m: Message = reply_to(q, 0, True)
+    m.answers.append(cname_record("a.example.com.", 100, "b.example.net."))
+    on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1)
+    c.check(not lk.done, "cname: incomplete chain is not the answer")
+    act2: Action = next_action(r, lk, 2)
+    q2: Message = question_of(act2)
+    c.equal_text(q2.questions[0].name, "b.example.net.", "cname: follow-up asks for the target")
+    m2: Message = reply_to(q2, 0, True)
+    m2.answers.append(a_record("b.example.net.", 50, "192.0.2.9"))
+    on_datagram(r, lk, bytes_of(m2), "10.0.0.1:53", 3)
+    c.check(lk.done and lk.result.status == STATUS_OK, "cname: resolved after following")
+    c.equal_text(lk.result.canonical, "b.example.net.", "cname: canonical name")
+    c.equal_int(len(lk.result.chain), 1, "cname: chain recorded")
+    c.equal_int(lk.result.ttl_s, 50, "cname: ttl is the smallest answer ttl")
+
+    # loop inside one reply
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk = lookup(r, "x.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    m = reply_to(q, 0, True)
+    m.answers.append(cname_record("x.example.com.", 10, "y.example.com."))
+    m.answers.append(cname_record("y.example.com.", 10, "x.example.com."))
+    on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1)
+    c.check(lk.done and lk.result.status == STATUS_TOO_DEEP, "cname: loop is detected")
+
+    # an A record for an unrelated owner in the answer section is not an answer
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk = lookup(r, "x.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    m = reply_to(q, 0, True)
+    m.answers.append(a_record("unrelated.example.org.", 10, "6.6.6.6"))
+    on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1)
+    c.check(lk.done and lk.result.status == STATUS_NODATA and len(lk.result.records) == 0, "cname: unrelated record ignored, NODATA")
+
+    # depth limit: every reply is one more CNAME hop
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    r.conf.max_cname_depth = 3
+    lk = lookup(r, "h0.example.com.", 1, 0)
+    hops: int = 0
+    while not lk.done and hops < 10:
+        qh: Message = question_of(next_action(r, lk, hops))
+        mh: Message = reply_to(qh, 0, True)
+        mh.answers.append(cname_record(qh.questions[0].name, 10, "h" + str(hops + 1) + ".example.com."))
+        on_datagram(r, lk, bytes_of(mh), "10.0.0.1:53", hops)
+        hops += 1
+    c.check(lk.done and lk.result.status == STATUS_TOO_DEEP, "cname: depth limit stops a long redirect chain")
+    c.equal_int(hops, 4, "cname: four queries (the original and three follow-ups)")
+
+
+def test_retries(c: Counter) -> None:
+    r: Resolver = make_resolver("nameserver 10.0.0.1\nnameserver 10.0.0.2\noptions timeout:2 attempts:2\n", 0)
+    lk: Lookup = lookup(r, "t.example.com.", 1, 0)
+    servers: list[str] = []
+    ids: list[int] = []
+    now: int = 0
+    while not lk.done:
+        act: Action = next_action(r, lk, now)
+        if act.kind != ACT_SEND:
+            break
+        servers.append(act.server)
+        ids.append(question_of(act).id)
+        c.equal_int(act.deadline_ms, now + 2000, "retry: deadline is now + timeout")
+        now = act.deadline_ms
+        on_timeout(r, lk, now)
+    c.equal_text(",".join(servers), "10.0.0.1:53,10.0.0.2:53,10.0.0.1:53,10.0.0.2:53", "retry: round robin over servers, two attempts each")
+    c.equal_int(lk.result.status, STATUS_TIMEOUT, "retry: ends in timeout")
+    c.equal_text(lk.result.error, "i/o timeout", "retry: timeout text")
+    distinct: bool = ids[0] != ids[1] or ids[1] != ids[2] or ids[2] != ids[3]
+    c.check(distinct, "retry: the id changes between sends")
+
+    # a timeout noticed by next_action itself (the driver just sleeps)
+    r = make_resolver("nameserver 10.0.0.1\noptions timeout:1 attempts:1\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    next_action(r, lk, 0)
+    act2: Action = next_action(r, lk, 5000)
+    c.equal_int(act2.kind, ACT_DONE, "retry: next_action past the deadline gives up when attempts are used")
+    c.equal_int(lk.result.status, STATUS_TIMEOUT, "retry: status timeout")
+
+    # connect failure moves on at once
+    r = make_resolver("nameserver 10.0.0.1\nnameserver 10.0.0.2\noptions attempts:1\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    next_action(r, lk, 0)
+    on_io_error(r, lk, 1)
+    act3: Action = next_action(r, lk, 1)
+    c.equal_text(act3.server, "10.0.0.2:53", "io error: next server")
+    q: Message = question_of(act3)
+    m: Message = reply_to(q, 0, True)
+    m.answers.append(a_record("t.example.com.", 5, "192.0.2.5"))
+    on_datagram(r, lk, bytes_of(m), "10.0.0.2:53", 2)
+    c.check(lk.done and lk.result.status == STATUS_OK, "io error: second server answers")
+
+    # SERVFAIL then a good answer from the next server
+    r = make_resolver("nameserver 10.0.0.1\nnameserver 10.0.0.2\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    on_datagram(r, lk, bytes_of(reply_to(q, 2, True)), "10.0.0.1:53", 1)
+    c.check(not lk.done, "servfail: not final")
+    act4: Action = next_action(r, lk, 1)
+    c.equal_text(act4.server, "10.0.0.2:53", "servfail: asks the next server")
+
+    # NXDOMAIN is final for the name: no other server is asked
+    r = make_resolver("nameserver 10.0.0.1\nnameserver 10.0.0.2\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    on_datagram(r, lk, bytes_of(reply_to(q, 3, True)), "10.0.0.1:53", 1)
+    c.check(lk.done and lk.result.status == STATUS_NXDOMAIN, "nxdomain: final")
+    c.equal_int(lk.result.queries_sent, 1, "nxdomain: one query")
+
+
+def test_tcp(c: Counter) -> None:
+    # truncated UDP reply: retry over TCP on the same server, framed
+    r: Resolver = make_resolver("nameserver 10.0.0.1\nnameserver 10.0.0.2\n", 1232)
+    lk: Lookup = lookup(r, "t.example.com.", 16, 0)
+    act: Action = next_action(r, lk, 0)
+    q: Message = question_of(act)
+    tc: Message = reply_to(q, 0, True)
+    tc.truncated = True
+    on_datagram(r, lk, bytes_of(tc), "10.0.0.1:53", 1)
+    act2: Action = next_action(r, lk, 1)
+    c.check(act2.tcp, "tcp: retry over TCP after TC")
+    c.equal_text(act2.server, "10.0.0.1:53", "tcp: same server")
+    c.equal_int(act2.data[0] * 256 + act2.data[1], len(act2.data) - 2, "tcp: length prefix")
+    q2: Message = question_of(act2)
+    full: Message = reply_to(q2, 0, True)
+    full.answers.append(Record("t.example.com.", 16, 1, 30))
+    full.answers[0].strings.append("v=test")
+    on_stream_message(r, lk, bytes_of(full), 2)
+    c.check(lk.done and lk.result.status == STATUS_OK, "tcp: answer over TCP")
+    c.equal_int(len(lk.result.records), 1, "tcp: one TXT record")
+
+    # a UDP datagram is not accepted while waiting on TCP
+    r = make_resolver("nameserver 10.0.0.1\noptions use-vc\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    act3: Action = next_action(r, lk, 0)
+    c.check(act3.tcp, "tcp: use-vc starts with TCP")
+    q3: Message = question_of(act3)
+    m: Message = reply_to(q3, 0, True)
+    m.answers.append(a_record("t.example.com.", 5, "192.0.2.5"))
+    c.check(not on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1), "tcp: datagram refused while on TCP")
+    # a mismatched TCP reply fails the server (no ignoring on a stream)
+    other: Message = reply_to(q3, 0, True)
+    other.id = (q3.id + 7) % 65536
+    on_stream_message(r, lk, bytes_of(other), 2)
+    c.check(lk.state != 2 or lk.done or lk.tries == 1, "tcp: bad reply counts as a server failure")
+    # TC on a TCP reply is accepted as it is (glibc and Go behavior)
+    r = make_resolver("nameserver 10.0.0.1\noptions use-vc\n", 0)
+    lk = lookup(r, "t.example.com.", 1, 0)
+    q4: Message = question_of(next_action(r, lk, 0))
+    m4: Message = reply_to(q4, 0, True)
+    m4.truncated = True
+    m4.answers.append(a_record("t.example.com.", 5, "192.0.2.5"))
+    on_stream_message(r, lk, bytes_of(m4), 1)
+    c.check(lk.done and lk.result.status == STATUS_OK, "tcp: TC over TCP still answers")
+
+    # stream reader: messages split at arbitrary points
+    reader: StreamReader = StreamReader()
+    a: list[int] = tcp_frame([1, 2, 3])
+    b: list[int] = tcp_frame([9, 8])
+    both: list[int] = []
+    for x in a:
+        both.append(x)
+    for y in b:
+        both.append(y)
+    got: list[str] = []
+    i: int = 0
+    while i < len(both):
+        reader.feed([both[i]])
+        m1: list[int] = reader.next_message()
+        while len(m1) > 0:
+            got.append(str(len(m1)) + ":" + str(m1[0]))
+            m1 = reader.next_message()
+        i += 1
+    c.equal_text(",".join(got), "3:1,2:9", "stream: byte-at-a-time reassembly")
+    c.equal_int(reader.pending(), 0, "stream: nothing left over")
+    small: StreamReader = StreamReader(10)
+    small.feed([0, 200, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    c.check(small.overflow, "stream: buffer bound")
+
+
+def test_cache(c: Counter) -> None:
+    r: Resolver = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk: Lookup = lookup(r, "c.example.com.", 1, 0)
+    q: Message = question_of(next_action(r, lk, 0))
+    m: Message = reply_to(q, 0, True)
+    m.answers.append(a_record("c.example.com.", 60, "192.0.2.1"))
+    m.answers.append(a_record("c.example.com.", 120, "192.0.2.2"))
+    on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1000)
+    c.check(lk.done, "cache: first lookup completes")
+    c.equal_int(r.cache.size(), 1, "cache: stored")
+
+    lk2: Lookup = lookup(r, "C.Example.COM", 1, 11000)
+    c.check(lk2.done and lk2.result.from_cache, "cache: second lookup answered from cache (case-insensitive)")
+    c.equal_int(lk2.result.queries_sent, 0, "cache: no query sent")
+    c.equal_int(lk2.result.records[0].ttl, 50, "cache: ttl reduced by the time spent (60 - 10)")
+    c.equal_int(lk2.result.records[1].ttl, 110, "cache: second record ttl")
+
+    lk3: Lookup = lookup(r, "c.example.com.", 1, 61000)
+    c.check(not lk3.done, "cache: entry expires with the smallest ttl")
+    c.equal_int(r.cache.size(), 0, "cache: expired entry removed")
+
+    # negative caching from the SOA minimum (RFC 2308)
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk = lookup(r, "gone.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    nx: Message = reply_to(q, 3, True)
+    nx.authority.append(soa_record("example.com.", 3600, "ns.example.com.", "h.example.com.", 1, 7200, 3600, 86400, 30))
+    on_datagram(r, lk, bytes_of(nx), "10.0.0.1:53", 0)
+    c.check(lk.done and lk.result.status == STATUS_NXDOMAIN, "negative: NXDOMAIN")
+    lk2 = lookup(r, "gone.example.com.", 1, 29000)
+    c.check(lk2.done and lk2.result.status == STATUS_NXDOMAIN and lk2.result.from_cache, "negative: cached for the SOA minimum (30 s)")
+    lk3 = lookup(r, "gone.example.com.", 1, 30000)
+    c.check(not lk3.done, "negative: expired after 30 s")
+
+    # no SOA: a negative answer is not cached
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk = lookup(r, "gone.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    on_datagram(r, lk, bytes_of(reply_to(q, 3, True)), "10.0.0.1:53", 0)
+    c.equal_int(r.cache.size(), 0, "negative: no SOA, no caching")
+
+    # bound and ttl clamp
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    r.cache.max_entries = 2
+    r.cache.max_ttl_s = 100
+    k: int = 0
+    while k < 5:
+        lk = lookup(r, "n" + str(k) + ".example.com.", 1, k * 1000)
+        q = question_of(next_action(r, lk, k * 1000))
+        m = reply_to(q, 0, True)
+        m.answers.append(a_record(q.questions[0].name, 3600, "192.0.2." + str(k + 1)))
+        on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", k * 1000)
+        k += 1
+    c.equal_int(r.cache.size(), 2, "cache: bounded by max_entries")
+    hit: Lookup = lookup(r, "n4.example.com.", 1, 5000)
+    c.check(hit.done and hit.result.from_cache, "cache: newest entry kept")
+    c.check(hit.result.records[0].ttl <= 100, "cache: ttl clamped to max_ttl_s")
+    miss: Lookup = lookup(r, "n0.example.com.", 1, 5000)
+    c.check(not miss.done, "cache: oldest entry evicted")
+
+
+def test_names_and_hosts(c: Counter) -> None:
+    r: Resolver = make_resolver("nameserver 10.0.0.1\nsearch lab.example.\n", 0)
+    lk: Lookup = lookup_host(r, "1.2.3.4", 0)
+    c.check(lk.done and lk.result.addresses[0] == "1.2.3.4" and lk.result.queries_sent == 0, "literal IP is returned as it is")
+    lk = lookup_host(r, "fe80::1%eth0", 0)
+    c.check(lk.done and lk.result.addresses[0] == "fe80::1%eth0", "literal IPv6 with zone")
+    lk = lookup_host(r, "localhost", 0)
+    c.check(lk.done and lk.result.from_hosts and lk.result.addresses[0] == "127.0.0.1", "hosts file first")
+    lk = lookup_host(r, "bad name", 0)
+    c.check(lk.done and lk.result.status == STATUS_NXDOMAIN and lk.result.queries_sent == 0, "invalid name fails without a query")
+    lk = lookup_host(r, "", 0)
+    c.check(lk.done and is_not_found(lk.result.status), "empty name fails")
+    lk = lookup_addr(r, "nonsense", 0)
+    c.check(lk.done and lk.result.status == STATUS_INVALID_NAME, "reverse lookup of a non-address")
+    lk = lookup_addr(r, "127.0.0.1", 0)
+    c.check(lk.done and lk.result.from_hosts and lk.result.names[0] == "localhost", "reverse lookup from hosts")
+    r.conf.hosts_first = False
+    lk = lookup_host(r, "localhost", 0)
+    c.check(not lk.done, "hosts_first false goes to DNS")
+
+
+def test_edns(c: Counter) -> None:
+    r: Resolver = make_resolver("nameserver 10.0.0.1\n", 1232)
+    lk: Lookup = lookup(r, "e.example.com.", 1, 0)
+    q: Message = question_of(next_action(r, lk, 0))
+    c.check(q.edns.present and q.edns.udp_size == 1232 and not q.edns.dnssec_ok, "edns: OPT with 1232 sent")
+    c.check(q.recursion_desired and not q.response, "edns: RD query")
+    # BADVERS-style extended rcode arrives through the OPT record
+    m: Message = reply_to(q, 0, True)
+    m.edns.present = True
+    m.edns.ext_rcode = 1
+    m.rcode = 0
+    c.equal_int(full_rcode(m), 16, "edns: extended rcode combines with header rcode")
+    on_datagram(r, lk, bytes_of(m), "10.0.0.1:53", 1)
+    c.check(lk.state != 3 or lk.result.status != STATUS_OK, "edns: BADVERS is not an answer")
+
+    r = make_resolver("nameserver 10.0.0.1\n", 0)
+    lk = lookup(r, "e.example.com.", 1, 0)
+    q = question_of(next_action(r, lk, 0))
+    c.check(not q.edns.present, "edns: no OPT when edns_size is 0")
+
+
+def main() -> int:
+    c: Counter = Counter()
+    test_spoofing(c)
+    test_cname(c)
+    test_retries(c)
+    test_tcp(c)
+    test_cache(c)
+    test_names_and_hosts(c)
+    test_edns(c)
+    return c.report("resolver behavior")
+
+
+sys.exit(main())
