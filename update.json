@@ -1,10 +1,22 @@
 {
   "name": "tigr-dns",
   "description": "DNS for Tigr: sans-IO message codec, stub resolver state machine, hosts and resolv.conf, system config.",
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr-dns/releases/download/v0.1.0/tigr-dns-v0.1.0.zip",
+      "sha256": "63bb8d003df07e61866b46958f59f2a2ba1e0dac2f2d57e315f83b53fa6a46a3",
+      "date": "2026-12-12",
+      "dependencies": {
+        "tigr-net": "v0.1.1"
+      }
+    }
+  },
   "imports": [
     "dns"
   ],
-  "verified_targets": []
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
