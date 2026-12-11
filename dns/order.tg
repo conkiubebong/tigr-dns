@@ -1,0 +1,92 @@
+"""Ordering of SRV (RFC 2782) and MX (RFC 5321) answers, and the SRV owner name.
+
+Records live inside a lookup result and cannot be moved out of it, so these
+functions return the indices of the records in the order to try them.
+"""
+
+from .message import Record, TYPE_MX, TYPE_SRV
+from ._name import fqdn
+
+
+def srv_name(service: str, proto: str, name: str) -> str:
+    """The owner name to ask for: `_sip._tcp.example.com.` from ("sip", "tcp", "example.com")."""
+    return "_" + service + "._" + proto + "." + fqdn(name)
+
+
+def _lcg(state: int) -> int:
+    return (state * 1103515245 + 12345) % 2147483648
+
+
+def mx_order(records: list[Record]) -> list[int]:
+    """Indices of the MX records by increasing preference; equal preferences keep their order."""
+    out: list[int] = []
+    n: int = len(records)
+    i: int = 0
+    while i < n:
+        if records[i].rtype == TYPE_MX and len(records[i].numbers) == 1:
+            pos: int = len(out)
+            while pos > 0 and records[out[pos - 1]].numbers[0] > records[i].numbers[0]:
+                pos -= 1
+            out.insert(pos, i)
+        i += 1
+    return out
+
+
+def srv_order(records: list[Record], seed: int) -> list[int]:
+    """Indices of the SRV records in the order a client should try them (RFC 2782).
+
+    Lower priority first. Inside one priority the next record is drawn at random
+    with probability proportional to its weight; records of weight 0 are only
+    chosen when nothing else of that priority remains, except that a group of
+    weight-0 records alone is taken in order. `seed` drives the draw, so the same
+    seed gives the same order.
+    """
+    pending: list[int] = []
+    i: int = 0
+    while i < len(records):
+        if records[i].rtype == TYPE_SRV and len(records[i].numbers) == 3:
+            pending.append(i)
+        i += 1
+    out: list[int] = []
+    state: int = seed % 2147483648
+    while len(pending) > 0:
+        best: int = records[pending[0]].numbers[0]
+        for p in pending:
+            if records[p].numbers[0] < best:
+                best = records[p].numbers[0]
+        group: list[int] = []
+        rest: list[int] = []
+        for p2 in pending:
+            if records[p2].numbers[0] == best:
+                group.append(p2)
+            else:
+                rest.append(p2)
+        # zero weights go first in the list so they are picked only by a draw of 0
+        ordered: list[int] = []
+        for g in group:
+            if records[g].numbers[1] == 0:
+                ordered.append(g)
+        for g2 in group:
+            if records[g2].numbers[1] != 0:
+                ordered.append(g2)
+        while len(ordered) > 0:
+            total: int = 0
+            for o in ordered:
+                total += records[o].numbers[1]
+            state = _lcg(state)
+            draw: int = 0
+            if total > 0:
+                draw = (state >> 4) % (total + 1)
+            running: int = 0
+            chosen: int = 0
+            k: int = 0
+            while k < len(ordered):
+                running += records[ordered[k]].numbers[1]
+                if running >= draw:
+                    chosen = k
+                    break
+                k += 1
+            out.append(ordered[chosen])
+            ordered.pop(chosen)
+        pending = rest
+    return out

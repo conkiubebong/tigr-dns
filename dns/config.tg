@@ -16,7 +16,7 @@ the golden tests:
   (at least 1), `rotate`, `single-request`, `use-vc`, `edns0`, `trust-ad`.
 """
 
-from ._ip import parse_ip, parse_ipv4, split_zone, format_ip
+from ._ip import parse_ip, parse_ipv4, split_zone, ZoneSplit, format_ip
 from ._name import ascii_lower
 
 
@@ -42,6 +42,7 @@ class ResolverConfig:
     max_ttl_s: int
     max_cname_depth: int
     hosts_first: bool
+    localhost_builtin: bool
 
     def __init__(self) -> None:
         self.servers = []
@@ -59,6 +60,7 @@ class ResolverConfig:
         self.max_ttl_s = 86400
         self.max_cname_depth = 8
         self.hosts_first = True
+        self.localhost_builtin = True
 
 
 class HostsTable:
@@ -81,26 +83,37 @@ def join_host_port(host: str, port: int) -> str:
     return host + ":" + str(port)
 
 
-def split_host_port(addr: str) -> tuple[str, int]:
+class HostPortText:
+    """A server address split into host text and port."""
+
+    host: str
+    port: int
+
+    def __init__(self, host: str, port: int) -> None:
+        self.host = host
+        self.port = port
+
+
+def split_host_port(addr: str) -> HostPortText:
     """Inverse of `join_host_port`; port is 53 when the text has none, host "" if malformed."""
     if addr.startswith("["):
         close: int = addr.find("]")
         if close < 0:
-            return ("", 0)
+            return HostPortText("", 0)
         host: str = addr[1:close]
         rest: str = addr[close + 1:]
         if rest == "":
-            return (host, 53)
+            return HostPortText(host, 53)
         if not rest.startswith(":"):
-            return ("", 0)
-        return (host, _port_number(rest[1:]))
+            return HostPortText("", 0)
+        return HostPortText(host, _port_number(rest[1:]))
     colon: int = addr.rfind(":")
     if colon < 0:
-        return (addr, 53)
+        return HostPortText(addr, 53)
     if addr.find(":") != colon:
         # bare IPv6 literal without brackets
-        return (addr, 53)
-    return (addr[0:colon], _port_number(addr[colon + 1:]))
+        return HostPortText(addr, 53)
+    return HostPortText(addr[0:colon], _port_number(addr[colon + 1:]))
 
 
 def _port_number(text: str) -> int:
@@ -177,7 +190,7 @@ def parse_resolv_conf(text: str, hostname: str = "") -> ResolverConfig:
         key: str = f[0]
         if key == "nameserver":
             if len(f) > 1 and len(conf.servers) < 3:
-                host: str = split_zone(f[1])[0]
+                host: str = split_zone(f[1]).addr
                 if len(parse_ip(host)) > 0:
                     conf.servers.append(join_host_port(f[1], 53))
         elif key == "domain":
@@ -315,13 +328,13 @@ def name_list(conf: ResolverConfig, name: str) -> list[str]:
 
 def _literal_ip(s: str) -> str:
     """Canonical text of an address with an optional zone, or "" (Go `parseLiteralIP`)."""
-    parts: tuple[str, str] = split_zone(s)
-    addr: list[int] = parse_ip(parts[0])
+    parts: ZoneSplit = split_zone(s)
+    addr: list[int] = parse_ip(parts.addr)
     if len(addr) == 0:
         return ""
     text: str = format_ip(addr)
-    if parts[1] != "":
-        return text + "%" + parts[1]
+    if parts.zone != "":
+        return text + "%" + parts.zone
     return text
 
 

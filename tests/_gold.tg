@@ -75,7 +75,15 @@ def bytes_to_hex(b: list[int]) -> str:
 
 
 def script_dir() -> str:
-    """Directory of the running test script (tests/)."""
+    """Directory of the running test script (tests/).
+
+    A native Linux build has no program name in sys.argv, so fall back to the
+    working directory: the repository root (tests/golden) or the tests folder.
+    """
+    if len(sys.argv) == 0:
+        if fs.exists("tests/golden"):
+            return "tests"
+        return "."
     p: str = sys.argv[0]
     cut: int = max(p.rfind("/"), p.rfind("\\"))
     if cut < 0:

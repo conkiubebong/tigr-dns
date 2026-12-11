@@ -1,0 +1,62 @@
+"""Throughput of the codec: decode and encode of realistic responses (native build).
+
+    daomai build --path . tests/bench.tg -o bench.exe  &&  bench.exe
+"""
+
+import time
+
+from dns import parse_message, pack_message, ParseResult, Message, Packed
+from _gold import hex_to_bytes, load_cases, GoldCase, script_dir
+
+
+def main() -> int:
+    cases: list[GoldCase] = load_cases(script_dir() + "/golden/go_corpus.txt")
+    wires: list[list[int]] = []
+    total_bytes: int = 0
+    for case in cases:
+        w: list[int] = hex_to_bytes(case.hexa)
+        total_bytes += len(w)
+        wires.append(w)
+    rounds: int = 200
+    t0: float = time.monotonic()
+    r: int = 0
+    msgs: int = 0
+    while r < rounds:
+        i: int = 0
+        while i < len(wires):
+            res: ParseResult = parse_message(wires[i])
+            if res.error != "":
+                print("parse error", res.error)
+                return 1
+            msgs += 1
+            i += 1
+        r += 1
+    t1: float = time.monotonic()
+    dt: float = t1 - t0
+    print("decode:", msgs, "messages,", total_bytes * rounds, "bytes in", dt, "s")
+    print("decode MB/s:", (total_bytes * rounds) / dt / 1000000.0, " messages/s:", msgs / dt)
+
+    parsed: list[Message] = []
+    j: int = 0
+    while j < len(wires):
+        parsed.append(parse_message(wires[j]).message)
+        j += 1
+    t2: float = time.monotonic()
+    r = 0
+    packed_bytes: int = 0
+    while r < rounds:
+        k: int = 0
+        while k < len(parsed):
+            out: Packed = pack_message(parsed[k])
+            packed_bytes += len(out.data)
+            k += 1
+        r += 1
+    t3: float = time.monotonic()
+    dt2: float = t3 - t2
+    print("encode:", packed_bytes, "bytes in", dt2, "s")
+    print("encode MB/s:", packed_bytes / dt2 / 1000000.0)
+    return 0
+
+
+import sys
+sys.exit(main())

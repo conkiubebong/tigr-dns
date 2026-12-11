@@ -367,7 +367,67 @@ func ipVerdicts(path string) {
 	}
 }
 
+// mutants prints deterministic corrupted variants of the corpus messages with Go's accept/reject
+// verdict, in the same `mal NAME VERDICT HEX` form as the hand-made malformed table.
+func mutants(perCase int) {
+	rnd := rand.New(rand.NewSource(7777))
+	n := 0
+	for _, c := range corpus() {
+		c.msg.Compress = true
+		wire, err := c.msg.Pack()
+		if err != nil {
+			panic(err)
+		}
+		for k := 0; k < perCase; k++ {
+			b := append([]byte{}, wire...)
+			switch rnd.Intn(6) {
+			case 0: // flip 1-3 random bytes
+				for j := 0; j <= rnd.Intn(3); j++ {
+					b[rnd.Intn(len(b))] = byte(rnd.Intn(256))
+				}
+			case 1: // truncate
+				b = b[:rnd.Intn(len(b))]
+			case 2: // delete a few bytes
+				p := rnd.Intn(len(b))
+				q := p + 1 + rnd.Intn(4)
+				if q > len(b) {
+					q = len(b)
+				}
+				b = append(b[:p], b[q:]...)
+			case 3: // insert random bytes
+				p := rnd.Intn(len(b) + 1)
+				ins := make([]byte, 1+rnd.Intn(4))
+				rnd.Read(ins)
+				b = append(b[:p], append(ins, b[p:]...)...)
+			case 4: // plant a compression pointer somewhere
+				p := 12 + rnd.Intn(len(b)-12)
+				if p+1 < len(b) {
+					b[p] = 0xC0 | byte(rnd.Intn(4))
+					b[p+1] = byte(rnd.Intn(256))
+				}
+			case 5: // change a header count
+				if len(b) >= 12 {
+					b[4+rnd.Intn(8)] = byte(rnd.Intn(256))
+				}
+			}
+			var m dns.Msg
+			verdict := "ok"
+			if m.Unpack(b) != nil {
+				verdict = "err"
+			}
+			fmt.Printf("mal m%d %s %s\n", n, verdict, hex.EncodeToString(b))
+			n++
+		}
+	}
+}
+
 func main() {
+	if len(os.Args) > 2 && os.Args[1] == "mutants" {
+		var per int
+		fmt.Sscanf(os.Args[2], "%d", &per)
+		mutants(per)
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "malformed" {
 		malformed()
 		return

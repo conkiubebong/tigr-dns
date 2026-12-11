@@ -40,10 +40,10 @@ def check_go_corpus(c: Counter, dirpath: str) -> None:
             continue
         c.equal_text(join(summarize(res.message)), join(norm_go(case.lines)), "go/" + case.name + " fields and text")
         packed = pack_message(res.message)
-        c.equal_text(packed[0], "", "go/" + case.name + " packs")
-        c.equal_text(bytes_to_hex(packed[1]), case.hexa, "go/" + case.name + " re-encodes to the same bytes")
+        c.equal_text(packed.error, "", "go/" + case.name + " packs")
+        c.equal_text(bytes_to_hex(packed.data), case.hexa, "go/" + case.name + " re-encodes to the same bytes")
         plain = pack_message(res.message, False)
-        c.equal_text(bytes_to_hex(plain[1]), case.uhex, "go/" + case.name + " uncompressed bytes")
+        c.equal_text(bytes_to_hex(plain.data), case.uhex, "go/" + case.name + " uncompressed bytes")
 
 
 def check_rust_corpus(c: Counter, dirpath: str) -> None:
@@ -67,7 +67,7 @@ def check_rust_corpus(c: Counter, dirpath: str) -> None:
             c.equal_text(join(summarize(res.message)), join(norm_go(gc.lines)), "rust/" + rc.name + " decodes to the Go text")
             # and our own re-encoding of the hickory bytes decodes identically (round trip)
             packed = pack_message(res.message)
-            back = parse_message(packed[1])
+            back = parse_message(packed.data)
             c.equal_text(join(summarize(back.message)), join(norm_go(gc.lines)), "rust/" + rc.name + " survives re-encoding")
         i += 1
 
@@ -108,12 +108,53 @@ def _expected_when_split(name: str) -> bool:
     return name == "unknown_type_empty"
 
 
+def check_mutants(c: Counter, dirpath: str) -> None:
+    """1200 corrupted variants of the corpus (tests/golden/go/main.go `mutants`), judged by Go and Rust.
+
+    Where Go and Rust agree, tigr-dns agrees. Where they differ (230 packets) tigr-dns sides
+    with Rust, the stricter one, in 213 and accepts in 17: those are zero-length or oddly typed
+    records of a type tigr-dns keeps as opaque RFC 3597 data but hickory parses or refuses.
+    """
+    both_ok: int = 0
+    both_err: int = 0
+    split_ours_ok: int = 0
+    split_ours_err: int = 0
+    for line in read_lines(dirpath + "/golden/mutants.txt"):
+        if not line.startswith("mal "):
+            continue
+        parts: list[str] = line.split(" ")
+        hexa: str = ""
+        if len(parts) > 4:
+            hexa = parts[4]
+        res = parse_message(hex_to_bytes(hexa))
+        ours: bool = res.error == ""
+        go_ok: bool = parts[2] == "ok"
+        rs_ok: bool = parts[3] == "ok"
+        if go_ok and rs_ok:
+            both_ok += 1
+            c.check(ours, "mutant " + parts[1] + ": accepted by Go and Rust, so by us")
+        elif not go_ok and not rs_ok:
+            both_err += 1
+            c.check(not ours, "mutant " + parts[1] + ": rejected by Go and Rust, so by us (" + hexa + ")")
+        else:
+            c.check(not (ours and not go_ok), "mutant " + parts[1] + ": never accept what Go rejects")
+            if ours:
+                split_ours_ok += 1
+            else:
+                split_ours_err += 1
+    c.equal_int(both_ok, 249, "mutants accepted by both")
+    c.equal_int(both_err, 721, "mutants rejected by both")
+    c.equal_int(split_ours_err, 213, "mutants where the libraries differ and we reject")
+    c.equal_int(split_ours_ok, 17, "mutants where the libraries differ and we accept")
+
+
 def main() -> int:
     c: Counter = Counter()
     dirpath: str = script_dir()
     check_go_corpus(c, dirpath)
     check_rust_corpus(c, dirpath)
     check_malformed(c, dirpath)
+    check_mutants(c, dirpath)
     return c.report("codec golden")
 
 

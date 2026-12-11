@@ -9,7 +9,7 @@ from dns import (
     Resolver, ResolverConfig, HostsTable, Lookup, Action, Message, Question, Record, ParseResult, StreamReader,
     parse_message, pack_message, parse_resolv_conf, parse_hosts, lookup, lookup_host, lookup_addr, next_action,
     on_datagram, on_stream_message, on_timeout, on_io_error, tcp_frame, a_record, aaaa_record, cname_record,
-    soa_record, ACT_SEND, ACT_WAIT, ACT_DONE, STATUS_OK, STATUS_NXDOMAIN, STATUS_NODATA, STATUS_TIMEOUT,
+    soa_record, srv_record, mx_record, srv_name, srv_order, mx_order, ACT_SEND, ACT_WAIT, ACT_DONE, STATUS_OK, STATUS_NXDOMAIN, STATUS_NODATA, STATUS_TIMEOUT,
     STATUS_SERVFAIL, STATUS_TOO_DEEP, STATUS_INVALID_NAME, is_not_found, full_rcode,
 )
 from _gold import Counter
@@ -40,7 +40,7 @@ def reply_to(q: Message, rcode: int, ra: bool) -> Message:
 
 
 def bytes_of(m: Message) -> list[int]:
-    return pack_message(m)[1]
+    return pack_message(m).data
 
 
 def test_spoofing(c: Counter) -> None:
@@ -343,9 +343,12 @@ def test_names_and_hosts(c: Counter) -> None:
     c.check(lk.done and lk.result.status == STATUS_INVALID_NAME, "reverse lookup of a non-address")
     lk = lookup_addr(r, "127.0.0.1", 0)
     c.check(lk.done and lk.result.from_hosts and lk.result.names[0] == "localhost", "reverse lookup from hosts")
+    lk = lookup_host(r, "app.LOCALHOST.", 0)
+    c.check(lk.done and lk.result.addresses[0] == "127.0.0.1" and lk.result.addresses[1] == "::1", "*.localhost is the loopback without a query")
     r.conf.hosts_first = False
+    r.conf.localhost_builtin = False
     lk = lookup_host(r, "localhost", 0)
-    c.check(not lk.done, "hosts_first false goes to DNS")
+    c.check(not lk.done, "hosts_first false and no built-in localhost goes to DNS")
 
 
 def test_edns(c: Counter) -> None:
@@ -369,8 +372,31 @@ def test_edns(c: Counter) -> None:
     c.check(not q.edns.present, "edns: no OPT when edns_size is 0")
 
 
+def test_order(c: Counter) -> None:
+    c.equal_text(srv_name("sip", "tcp", "example.com"), "_sip._tcp.example.com.", "srv name")
+    rs: list[Record] = [srv_record("s.", 1, 20, 5, 1, "c."), srv_record("s.", 1, 10, 0, 2, "a."), srv_record("s.", 1, 10, 60, 3, "b."), srv_record("s.", 1, 10, 40, 4, "d.")]
+    first: dict[str, int] = {}
+    t: int = 0
+    while t < 2000:
+        o: list[int] = srv_order(rs, t * 7 + 1)
+        c.check(len(o) == 4 and o[3] == 0, "srv: lower priority first")
+        k: str = str(o[0])
+        if k in first:
+            first[k] += 1
+        else:
+            first[k] = 1
+        t += 1
+    c.check(first["2"] > 1000 and first["2"] < 1400, "srv: weight 60 of 100 wins about 60 percent: " + str(first["2"]))
+    c.check(first["3"] > 600 and first["3"] < 1000, "srv: weight 40 wins about 40 percent: " + str(first["3"]))
+    c.check("1" not in first or first["1"] < 60, "srv: weight 0 rarely first")
+    c.equal_text(",".join([str(x) for x in srv_order(rs, 5)]), ",".join([str(x) for x in srv_order(rs, 5)]), "srv: same seed same order")
+    ms: list[Record] = [mx_record("m.", 1, 20, "b."), mx_record("m.", 1, 10, "a."), mx_record("m.", 1, 20, "c.")]
+    c.equal_text(",".join([str(x) for x in mx_order(ms)]), "1,0,2", "mx: by preference, stable")
+
+
 def main() -> int:
     c: Counter = Counter()
+    test_order(c)
     test_spoofing(c)
     test_cname(c)
     test_retries(c)

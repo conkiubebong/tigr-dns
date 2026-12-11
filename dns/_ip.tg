@@ -159,12 +159,23 @@ def parse_ip(text: str) -> list[int]:
     return parse_ipv4(text)
 
 
-def split_zone(text: str) -> tuple[str, str]:
-    """Split `fe80::1%eth0` into (`fe80::1`, `eth0`); the zone is empty when absent."""
+class ZoneSplit:
+    """An address text split from its zone: `fe80::1%eth0` gives addr `fe80::1`, zone `eth0`."""
+
+    addr: str
+    zone: str
+
+    def __init__(self, addr: str, zone: str) -> None:
+        self.addr = addr
+        self.zone = zone
+
+
+def split_zone(text: str) -> ZoneSplit:
+    """Split `fe80::1%eth0` into addr and zone; the zone is empty when absent."""
     pos: int = text.find("%")
     if pos < 0:
-        return (text, "")
-    return (text[0:pos], text[pos + 1:])
+        return ZoneSplit(text, "")
+    return ZoneSplit(text[0:pos], text[pos + 1:])
 
 
 def format_ipv4(b: list[int]) -> str:
@@ -260,7 +271,7 @@ def reverse_name(text: str) -> str:
 
     Returns an empty string when `text` is not an address.
     """
-    addr: list[int] = parse_ip(split_zone(text)[0])
+    addr: list[int] = parse_ip(split_zone(text).addr)
     if len(addr) == 4:
         return str(addr[3]) + "." + str(addr[2]) + "." + str(addr[1]) + "." + str(addr[0]) + ".in-addr.arpa."
     if len(addr) == 16:

@@ -40,7 +40,7 @@ def key_of(server: str, proto: str, qname: str, qtype: int) -> str:
 
 
 def host_of(server: str) -> str:
-    return split_host_port(server)[0]
+    return split_host_port(server).host
 
 
 def drive(c: Counter, label: str, r: Resolver, lk: Lookup, events: list[QEvent], match_bytes: bool, now0: int) -> list[str]:

@@ -29,14 +29,14 @@ validated replies are cached by TTL.
 """
 
 from .message import (
-    Message, Record, ParseResult, Edns, Question, parse_message, pack_message, clone_record, full_rcode, new_query,
+    Message, Record, ParseResult, Packed, Edns, Question, parse_message, pack_message, clone_record, full_rcode, new_query,
     TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_PTR, TYPE_ANY, RCODE_SERVFAIL,
 )
 from ._name import ascii_lower, name_equal, fqdn, canonical_name
 from ._ip import parse_ip, split_zone, reverse_name
 from .config import (
     ResolverConfig, HostsTable, name_list, is_domain_name, hosts_lookup_addrs, hosts_lookup_names,
-    hosts_canonical_name, split_host_port,
+    hosts_canonical_name, split_host_port, HostPortText,
 )
 from .cache import Cache, CacheHit, cache_key, cache_get, cache_put
 
@@ -248,9 +248,9 @@ def lookup(r: Resolver, name: str, qtype: int, now_ms: int) -> Lookup:
 
 
 def lookup_host(r: Resolver, name: str, now_ms: int) -> Lookup:
-    """Addresses for a host name: an IP literal, the hosts file, then A and AAAA queries."""
+    """Addresses for a host name: an IP literal, the hosts file, `localhost`, then A and AAAA queries."""
     lk: Lookup = Lookup(name, [TYPE_A, TYPE_AAAA])
-    literal: str = split_zone(name)[0]
+    literal: str = split_zone(name).addr
     if len(parse_ip(literal)) > 0:
         lk.result.addresses.append(name)
         lk.result.from_hosts = True
@@ -265,8 +265,21 @@ def lookup_host(r: Resolver, name: str, now_ms: int) -> Lookup:
             lk.result.from_hosts = True
             _finish(lk, 0, "")
             return lk
+    if r.conf.localhost_builtin and _is_localhost(name):
+        lk.result.addresses.append("127.0.0.1")
+        lk.result.addresses.append("::1")
+        lk.result.canonical = fqdn(name)
+        lk.result.from_hosts = True
+        _finish(lk, 0, "")
+        return lk
     _begin(r, lk, name, now_ms)
     return lk
+
+
+def _is_localhost(name: str) -> bool:
+    """`localhost` and `*.localhost` always mean the loopback (RFC 6761 section 6.3)."""
+    n: str = canonical_name(name)
+    return n == "localhost." or n.endswith(".localhost.")
 
 
 def lookup_addr(r: Resolver, addr: str, now_ms: int) -> Lookup:
@@ -336,11 +349,11 @@ def next_action(r: Resolver, lk: Lookup, now_ms: int) -> Action:
     lk.qid = _next_id(r)
     q: Message = new_query(lk.qid, lk.qname, lk.qtypes[lk.ti], 1, True, r.conf.edns_size)
     q.authentic_data = r.conf.trust_ad
-    packed: tuple[str, list[int]] = pack_message(q)
-    if packed[0] != "":
+    packed: Packed = pack_message(q)
+    if packed.error != "":
         _finish(lk, 6, "invalid domain name")
         return Action(3, False, "", [], 0)
-    lk.wire = packed[1]
+    lk.wire = packed.data
     lk.deadline_ms = now_ms + r.conf.timeout_ms
     lk.state = 2
     lk.result.queries_sent += 1
@@ -355,14 +368,14 @@ def next_action(r: Resolver, lk: Lookup, now_ms: int) -> Action:
 
 
 def _same_server(a: str, b: str) -> bool:
-    ha: tuple[str, int] = split_host_port(a)
-    hb: tuple[str, int] = split_host_port(b)
-    if ha[1] != hb[1]:
+    ha: HostPortText = split_host_port(a)
+    hb: HostPortText = split_host_port(b)
+    if ha.port != hb.port:
         return False
-    pa: list[int] = parse_ip(split_zone(ha[0])[0])
-    pb: list[int] = parse_ip(split_zone(hb[0])[0])
+    pa: list[int] = parse_ip(split_zone(ha.host).addr)
+    pb: list[int] = parse_ip(split_zone(hb.host).addr)
     if len(pa) == 0 or len(pa) != len(pb):
-        return ha[0] == hb[0]
+        return ha.host == hb.host
     i: int = 0
     while i < len(pa):
         if pa[i] != pb[i]:

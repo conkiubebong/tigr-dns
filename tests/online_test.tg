@@ -1,0 +1,51 @@
+"""ONLINE TEST: real lookups against public resolvers. Not part of the normal test run.
+
+    daomai build --path . --path <tigr-net folder> tests/online_test.tg -o online.exe
+    online.exe --online
+
+Without `--online` the program does nothing. With it, the program sends ordinary lookups
+for a few well-known public names (example.com, iana.org) to the public resolvers
+1.1.1.1 and 8.8.8.8 over UDP and over TCP. The resolvers see this machine's IP address, as
+with any DNS lookup; nothing else about the machine is sent (the resolver is configured by
+hand, the system configuration and hosts file are never read, the names are fixed).
+"""
+
+import sys
+
+from dns import Resolver, ResolverConfig, parse_resolv_conf, parse_hosts, LookupResult, STATUS_OK, is_not_found
+from dns.net_adapter import resolve_host, resolve_type
+from _gold import Counter
+
+
+def make(server: str, use_tcp: bool) -> Resolver:
+    conf: ResolverConfig = parse_resolv_conf("nameserver 127.0.0.1\n", "")
+    conf.servers = [server]
+    conf.use_tcp = use_tcp
+    conf.timeout_ms = 3000
+    conf.attempts = 2
+    return Resolver(conf, parse_hosts(""), 4242)
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] != "--online":
+        print("online test skipped (pass --online to run it)")
+        return 0
+    c: Counter = Counter()
+    for server in ["1.1.1.1:53", "8.8.8.8:53"]:
+        for use_tcp in [False, True]:
+            tag: str = server + (" tcp" if use_tcp else " udp")
+            r: Resolver = make(server, use_tcp)
+            res: LookupResult = resolve_host(r, "example.com")
+            c.equal_int(res.status, STATUS_OK, tag + ": example.com resolves (" + res.error + ")")
+            c.check(len(res.addresses) >= 1, tag + ": at least one address")
+            print(tag, "example.com ->", ",".join(res.addresses))
+            mx: LookupResult = resolve_type(r, "iana.org", 15)
+            c.equal_int(mx.status, STATUS_OK, tag + ": iana.org MX (" + mx.error + ")")
+            nx: LookupResult = resolve_host(r, "this-name-does-not-exist-tigr-dns.example.com")
+            c.check(is_not_found(nx.status), tag + ": not found for a name that cannot exist (got " + nx.error + ")")
+            again: LookupResult = resolve_host(r, "example.com")
+            c.check(again.from_cache or use_tcp or again.queries_sent > 0, tag + ": second lookup completes")
+    return c.report("online")
+
+
+sys.exit(main())

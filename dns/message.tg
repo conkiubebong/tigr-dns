@@ -22,7 +22,7 @@ codec, as Go miekg/dns (`IsEdns0`) and Rust hickory-proto (`Edns`) do.
 """
 
 from ._ip import parse_ipv4, parse_ipv6, format_ipv4, format_ipv6
-from ._name import pack_name, unpack_name, canonical_name, name_equal, parse_name, labels_to_name
+from ._name import pack_name, unpack_name, canonical_name, name_equal, parse_name, labels_to_name, NameRead
 
 TYPE_A: int = 1
 TYPE_NS: int = 2
@@ -174,6 +174,17 @@ class ParseResult:
     def __init__(self, error: str, message: Message) -> None:
         self.error = error
         self.message = message
+
+
+class Packed:
+    """Outcome of `pack_message`: `error` is "" when `data` holds the wire bytes."""
+
+    error: str
+    data: list[int]
+
+    def __init__(self, error: str, data: list[int]) -> None:
+        self.error = error
+        self.data = data
 
 
 class DnsError(Exception):
@@ -464,9 +475,14 @@ def _pack_record(buf: list[int], rr: Record, comp: dict[str, int], compress: boo
         return "type or class out of range"
     if rr.ttl < 0 or rr.ttl > 4294967295:
         return "ttl out of range"
-    _put16(buf, rr.rtype)
-    _put16(buf, rr.rclass)
-    _put32(buf, rr.ttl)
+    buf.append(rr.rtype >> 8)
+    buf.append(rr.rtype & 255)
+    buf.append(rr.rclass >> 8)
+    buf.append(rr.rclass & 255)
+    buf.append((rr.ttl >> 24) & 255)
+    buf.append((rr.ttl >> 16) & 255)
+    buf.append((rr.ttl >> 8) & 255)
+    buf.append(rr.ttl & 255)
     len_at: int = len(buf)
     buf.append(0)
     buf.append(0)
@@ -509,8 +525,8 @@ def _pack_opt(buf: list[int], e: Edns, rcode_hi: int) -> str:
     return ""
 
 
-def pack_message(m: Message, compress: bool = True) -> tuple[str, list[int]]:
-    """Encode a message, with name compression unless `compress` is false; returns (error, bytes).
+def pack_message(m: Message, compress: bool = True) -> Packed:
+    """Encode a message, with name compression unless `compress` is false; returns a `Packed` (`error`, `data`).
 
     On error the bytes list is empty. Counts are the section lengths (plus 1
     in the additional section when `m.edns.present`).
@@ -540,7 +556,7 @@ def pack_message(m: Message, compress: bool = True) -> tuple[str, list[int]]:
     if m.edns.present:
         extra = 1
     if len(m.questions) > 65535 or len(m.answers) > 65535 or len(m.authority) > 65535 or len(m.additional) + extra > 65535:
-        return ("too many records", [])
+        return Packed("too many records", [])
     _put16(buf, len(m.questions))
     _put16(buf, len(m.answers))
     _put16(buf, len(m.authority))
@@ -548,45 +564,45 @@ def pack_message(m: Message, compress: bool = True) -> tuple[str, list[int]]:
     for q in m.questions:
         err: str = pack_name(buf, q.name, comp, compress, compress)
         if err != "":
-            return (err, [])
+            return Packed(err, [])
         _put16(buf, q.qtype)
         _put16(buf, q.qclass)
     for rr in m.answers:
         err2: str = _pack_record(buf, rr, comp, compress)
         if err2 != "":
-            return (err2, [])
+            return Packed(err2, [])
     for rr2 in m.authority:
         err3: str = _pack_record(buf, rr2, comp, compress)
         if err3 != "":
-            return (err3, [])
+            return Packed(err3, [])
     for rr3 in m.additional:
         err4: str = _pack_record(buf, rr3, comp, compress)
         if err4 != "":
-            return (err4, [])
+            return Packed(err4, [])
     if m.edns.present:
         err5: str = _pack_opt(buf, m.edns, m.edns.ext_rcode)
         if err5 != "":
-            return (err5, [])
+            return Packed(err5, [])
     if len(buf) > MAX_MESSAGE:
-        return ("message longer than 65535 bytes", [])
-    return ("", buf)
+        return Packed("message longer than 65535 bytes", [])
+    return Packed("", buf)
 
 
 def pack_query(qid: int, name: str, qtype: int, udp_size: int = 0, recursion_desired: bool = True) -> list[int]:
     """Wire bytes of a standard IN query; an empty list when `name` is invalid."""
-    r: tuple[str, list[int]] = pack_message(new_query(qid, name, qtype, 1, recursion_desired, udp_size))
-    return r[1]
+    r: Packed = pack_message(new_query(qid, name, qtype, 1, recursion_desired, udp_size))
+    return r.data
 
 
-def pack_truncated(m: Message, limit: int) -> tuple[str, list[int]]:
+def pack_truncated(m: Message, limit: int) -> Packed:
     """Encode for a transport limit (for example 512 on UDP without EDNS).
 
     If the message is longer than `limit`, whole records are dropped from the
     end (additional, then authority, then answers) until it fits, and the TC
     bit is set when anything but the additional section lost a record.
     """
-    first: tuple[str, list[int]] = pack_message(m)
-    if first[0] != "" or len(first[1]) <= limit:
+    first: Packed = pack_message(m)
+    if first.error != "" or len(first.data) <= limit:
         return first
     work: Message = Message()
     work.id = m.id
@@ -626,8 +642,8 @@ def pack_truncated(m: Message, limit: int) -> tuple[str, list[int]]:
         while i < n_add:
             work.additional.append(clone_record(m.additional[i]))
             i += 1
-        out: tuple[str, list[int]] = pack_message(work)
-        if out[0] != "" or len(out[1]) <= limit:
+        out: Packed = pack_message(work)
+        if out.error != "" or len(out.data) <= limit:
             return out
         if n_add > 0:
             n_add -= 1
@@ -659,23 +675,23 @@ def _unpack_rdata(msg: list[int], off: int, end: int, rr: Record) -> str:
         rr.address = format_ipv6(msg[off:end])
         return ""
     if t == 2 or t == 5 or t == 12:
-        r: tuple[str, str, int] = unpack_name(msg, off)
-        if r[0] != "":
-            return r[0]
-        if r[2] != end:
+        r: NameRead = unpack_name(msg, off)
+        if r.error != "":
+            return r.error
+        if r.end != end:
             return "name does not fill rdata"
-        rr.target = r[1]
+        rr.target = r.name
         return ""
     if t == 15:
         if size < 3:
             return "bad MX rdata length"
         rr.numbers.append(_get16(msg, off))
-        r2: tuple[str, str, int] = unpack_name(msg, off + 2)
-        if r2[0] != "":
-            return r2[0]
-        if r2[2] != end:
+        r2: NameRead = unpack_name(msg, off + 2)
+        if r2.error != "":
+            return r2.error
+        if r2.end != end:
             return "name does not fill rdata"
-        rr.target = r2[1]
+        rr.target = r2.name
         return ""
     if t == 33:
         if size < 7:
@@ -683,27 +699,27 @@ def _unpack_rdata(msg: list[int], off: int, end: int, rr: Record) -> str:
         rr.numbers.append(_get16(msg, off))
         rr.numbers.append(_get16(msg, off + 2))
         rr.numbers.append(_get16(msg, off + 4))
-        r3: tuple[str, str, int] = unpack_name(msg, off + 6)
-        if r3[0] != "":
-            return r3[0]
-        if r3[2] != end:
+        r3: NameRead = unpack_name(msg, off + 6)
+        if r3.error != "":
+            return r3.error
+        if r3.end != end:
             return "name does not fill rdata"
-        rr.target = r3[1]
+        rr.target = r3.name
         return ""
     if t == 6:
-        s1: tuple[str, str, int] = unpack_name(msg, off)
-        if s1[0] != "":
-            return s1[0]
-        if s1[2] > end:
+        s1: NameRead = unpack_name(msg, off)
+        if s1.error != "":
+            return s1.error
+        if s1.end > end:
             return "SOA mname past rdata"
-        s2: tuple[str, str, int] = unpack_name(msg, s1[2])
-        if s2[0] != "":
-            return s2[0]
-        if s2[2] + 20 != end:
+        s2: NameRead = unpack_name(msg, s1.end)
+        if s2.error != "":
+            return s2.error
+        if s2.end + 20 != end:
             return "bad SOA rdata length"
-        rr.target = s1[1]
-        rr.rname = s2[1]
-        p: int = s2[2]
+        rr.target = s1.name
+        rr.rname = s2.name
+        p: int = s2.end
         k: int = 0
         while k < 5:
             rr.numbers.append(_get32(msg, p))
@@ -786,13 +802,13 @@ def parse_message(msg: list[int]) -> ParseResult:
     off: int = 12
     i: int = 0
     while i < qd:
-        nm: tuple[str, str, int] = unpack_name(msg, off)
-        if nm[0] != "":
-            return ParseResult(nm[0], m)
-        off = nm[2]
+        nm: NameRead = unpack_name(msg, off)
+        if nm.error != "":
+            return ParseResult(nm.error, m)
+        off = nm.end
         if off + 4 > size:
             return ParseResult("truncated question", m)
-        m.questions.append(Question(nm[1], _get16(msg, off), _get16(msg, off + 2)))
+        m.questions.append(Question(nm.name, _get16(msg, off), _get16(msg, off + 2)))
         off += 4
         i += 1
     section: int = 0
@@ -804,16 +820,16 @@ def parse_message(msg: list[int]) -> ParseResult:
             count = ar
         j: int = 0
         while j < count:
-            rn: tuple[str, str, int] = unpack_name(msg, off)
-            if rn[0] != "":
-                return ParseResult(rn[0], m)
-            off = rn[2]
+            rn: NameRead = unpack_name(msg, off)
+            if rn.error != "":
+                return ParseResult(rn.error, m)
+            off = rn.end
             if off + 10 > size:
                 return ParseResult("truncated record header", m)
-            rtype: int = _get16(msg, off)
-            rclass: int = _get16(msg, off + 2)
-            ttl: int = _get32(msg, off + 4)
-            rdlen: int = _get16(msg, off + 8)
+            rtype: int = msg[off] * 256 + msg[off + 1]
+            rclass: int = msg[off + 2] * 256 + msg[off + 3]
+            ttl: int = ((msg[off + 4] * 256 + msg[off + 5]) * 256 + msg[off + 6]) * 256 + msg[off + 7]
+            rdlen: int = msg[off + 8] * 256 + msg[off + 9]
             off += 10
             rdend: int = off + rdlen
             if rdend > size:
@@ -823,13 +839,13 @@ def parse_message(msg: list[int]) -> ParseResult:
                     return ParseResult("OPT record outside the additional section", m)
                 if m.edns.present:
                     return ParseResult("more than one OPT record", m)
-                if rn[1] != ".":
+                if rn.name != ".":
                     return ParseResult("OPT owner name is not the root", m)
                 e1: str = _unpack_edns(msg, off, rdend, m.edns, rclass, ttl)
                 if e1 != "":
                     return ParseResult(e1, m)
             else:
-                rr: Record = Record(rn[1], rtype, rclass, ttl)
+                rr: Record = Record(rn.name, rtype, rclass, ttl)
                 e2: str = _unpack_rdata(msg, off, rdend, rr)
                 if e2 != "":
                     return ParseResult(e2, m)

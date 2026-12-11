@@ -1,0 +1,16 @@
+"""Prints what the Linux system module sees (counts only).
+
+    daomai build --target linux-x64 --path . tests/probe_system_linux.tg -o probe
+"""
+
+from dns.linux.system import system_config, system_hosts, hostname, parse_nsswitch_hosts_first
+from dns import hosts_lookup_addrs
+
+conf = system_config()
+print("servers:", len(conf.servers))
+print("search domains:", len(conf.search))
+print("ndots:", conf.ndots)
+print("hosts first:", conf.hosts_first)
+h = system_hosts()
+print("localhost:", hosts_lookup_addrs(h, "localhost"))
+print("nsswitch dns-first:", parse_nsswitch_hosts_first("hosts: dns files\n"), parse_nsswitch_hosts_first("hosts: files mdns dns\n"))

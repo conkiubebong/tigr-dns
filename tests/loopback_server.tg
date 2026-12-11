@@ -12,7 +12,7 @@ import sys
 import tigr_net
 from tigr_net import PacketConn, Listener, Conn, Poller, READABLE
 from dns import (
-    Message, Question, Record, ParseResult, parse_message, pack_message, a_record, cname_record, aaaa_record,
+    Message, Question, Record, ParseResult, Packed, parse_message, pack_message, a_record, cname_record, aaaa_record,
     soa_record, name_equal, canonical_name,
 )
 
@@ -119,12 +119,12 @@ def main() -> int:
                 if qn == "slow.test.":
                     continue
                 reply: Message = build_answer(res.message)
-                wire: tuple[str, list[int]] = pack_message(reply)
-                if len(wire[1]) > limit_for(res.message):
+                wire: Packed = pack_message(reply)
+                if len(wire.data) > limit_for(res.message):
                     reply.answers = []
                     reply.truncated = True
                     wire = pack_message(reply)
-                out: list[u8] = to_u8(wire[1])
+                out: list[u8] = to_u8(wire.data)
                 pc.send_to(out, 0, len(out), pc.from_addr)
             else:
                 c: Conn = ln.try_accept()
@@ -142,9 +142,9 @@ def main() -> int:
                     continue
                 res2: ParseResult = parse_message(to_ints(body, size))
                 if res2.error == "" and len(res2.message.questions) == 1:
-                    wire2: tuple[str, list[int]] = pack_message(build_answer(res2.message))
-                    framed: list[int] = [len(wire2[1]) >> 8, len(wire2[1]) & 255]
-                    for b in wire2[1]:
+                    wire2: Packed = pack_message(build_answer(res2.message))
+                    framed: list[int] = [len(wire2.data) >> 8, len(wire2.data) & 255]
+                    for b in wire2.data:
                         framed.append(b)
                     out2: list[u8] = to_u8(framed)
                     c.write(out2, 0, len(out2))
