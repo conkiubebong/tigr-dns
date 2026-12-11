@@ -1,0 +1,172 @@
+"""TTL cache of validated responses, keyed by lower-case name and record type.
+
+Entries hold the answer and authority sections of one response. A positive
+entry lives for the smallest answer TTL; a negative entry (NXDOMAIN or NODATA)
+for the smaller of the SOA record TTL and its minimum field (RFC 2308). A
+response without an SOA record in a negative answer is not cached. TTLs are
+clamped to `[min_ttl_s, max_ttl_s]`. Time is the caller's monotonic clock in
+milliseconds; nothing here reads a clock.
+"""
+
+from .message import Message, Record, clone_record, full_rcode, TYPE_SOA
+from ._name import ascii_lower, fqdn
+
+
+class CacheEntry:
+    """One cached response: sections, rcode and its lifetime."""
+
+    msg: Message
+    stored_ms: int
+    expires_ms: int
+    rcode: int
+
+    def __init__(self, msg: Message, stored_ms: int, expires_ms: int, rcode: int) -> None:
+        self.msg = msg
+        self.stored_ms = stored_ms
+        self.expires_ms = expires_ms
+        self.rcode = rcode
+
+
+class CacheHit:
+    """Result of `Cache.get`: `found` false means a miss (or expired entry)."""
+
+    found: bool
+    msg: Message
+
+    def __init__(self, found: bool, msg: Message) -> None:
+        self.found = found
+        self.msg = msg
+
+
+class Cache:
+    """Bounded response cache; the entry closest to expiry is evicted first."""
+
+    entries: dict[str, CacheEntry]
+    max_entries: int
+    min_ttl_s: int
+    max_ttl_s: int
+    hits: int
+    misses: int
+
+    def __init__(self, max_entries: int = 512, min_ttl_s: int = 0, max_ttl_s: int = 86400) -> None:
+        self.entries = {}
+        self.max_entries = max_entries
+        self.min_ttl_s = min_ttl_s
+        self.max_ttl_s = max_ttl_s
+        self.hits = 0
+        self.misses = 0
+
+    def size(self) -> int:
+        return len(self.entries)
+
+    def clear(self) -> None:
+        self.entries = {}
+
+
+def cache_key(name: str, qtype: int) -> str:
+    return ascii_lower(fqdn(name)) + "|" + str(qtype)
+
+
+def _negative_ttl(msg: Message) -> int:
+    """TTL for a negative answer from its SOA record, or -1 when there is none."""
+    best: int = -1
+    for rr in msg.authority:
+        if rr.rtype == TYPE_SOA and len(rr.numbers) == 5:
+            t: int = rr.ttl
+            if rr.numbers[4] < t:
+                t = rr.numbers[4]
+            if best < 0 or t < best:
+                best = t
+    return best
+
+
+def response_ttl_s(msg: Message) -> int:
+    """Seconds this response may be cached (0 or less: do not cache)."""
+    rc: int = full_rcode(msg)
+    if rc == 3 or (rc == 0 and len(msg.answers) == 0):
+        return _negative_ttl(msg)
+    if rc != 0:
+        return 0
+    best: int = -1
+    for rr in msg.answers:
+        if best < 0 or rr.ttl < best:
+            best = rr.ttl
+    return best
+
+
+def _copy_sections(msg: Message, elapsed_s: int) -> Message:
+    out: Message = Message()
+    out.id = msg.id
+    out.response = True
+    out.authoritative = msg.authoritative
+    out.recursion_desired = msg.recursion_desired
+    out.recursion_available = msg.recursion_available
+    out.authentic_data = msg.authentic_data
+    out.rcode = msg.rcode
+    out.edns.present = msg.edns.present
+    out.edns.ext_rcode = msg.edns.ext_rcode
+    for rr in msg.answers:
+        c: Record = clone_record(rr)
+        c.ttl = rr.ttl - elapsed_s
+        if c.ttl < 0:
+            c.ttl = 0
+        out.answers.append(c)
+    for rr2 in msg.authority:
+        c2: Record = clone_record(rr2)
+        c2.ttl = rr2.ttl - elapsed_s
+        if c2.ttl < 0:
+            c2.ttl = 0
+        out.authority.append(c2)
+    return out
+
+
+def cache_put(cache: Cache, key: str, msg: Message, now_ms: int) -> bool:
+    """Store a validated response; returns whether it was cached."""
+    ttl: int = response_ttl_s(msg)
+    if ttl <= 0 and cache.min_ttl_s <= 0:
+        return False
+    if ttl < cache.min_ttl_s:
+        ttl = cache.min_ttl_s
+    if ttl > cache.max_ttl_s:
+        ttl = cache.max_ttl_s
+    if ttl <= 0:
+        return False
+    if key not in cache.entries and len(cache.entries) >= cache.max_entries:
+        _evict(cache, now_ms)
+    cache.entries[key] = CacheEntry(_copy_sections(msg, 0), now_ms, now_ms + ttl * 1000, full_rcode(msg))
+    return True
+
+
+def _evict(cache: Cache, now_ms: int) -> None:
+    victim: str = ""
+    soonest: int = 0
+    have: bool = False
+    for k in cache.entries.keys():
+        e_exp: int = cache.entries[k].expires_ms
+        if e_exp <= now_ms:
+            victim = k
+            have = True
+            break
+        if not have or e_exp < soonest:
+            soonest = e_exp
+            victim = k
+            have = True
+    if have:
+        cache.entries.pop(victim)
+
+
+def cache_get(cache: Cache, key: str, now_ms: int) -> CacheHit:
+    """A copy of the cached response with TTLs reduced by the time spent in the cache."""
+    if key not in cache.entries:
+        cache.misses += 1
+        return CacheHit(False, Message())
+    exp: int = cache.entries[key].expires_ms
+    if now_ms >= exp:
+        cache.entries.pop(key)
+        cache.misses += 1
+        return CacheHit(False, Message())
+    elapsed_s: int = (now_ms - cache.entries[key].stored_ms) // 1000
+    if elapsed_s < 0:
+        elapsed_s = 0
+    cache.hits += 1
+    return CacheHit(True, _copy_sections(cache.entries[key].msg, elapsed_s))

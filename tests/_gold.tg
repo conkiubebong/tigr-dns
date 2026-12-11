@@ -1,0 +1,158 @@
+"""Shared helpers for the tigr-dns tests: tiny check counter, hex, golden loader."""
+
+import fs
+import sys
+
+from dns.message import Message, full_rcode, record_text
+
+
+class Counter:
+    """Counts checks and failures; `report` prints the verdict."""
+
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def check(self, cond: bool, label: str) -> None:
+        if cond:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + label)
+
+    def equal_text(self, got: str, want: str, label: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + label)
+            print("  got:  " + got)
+            print("  want: " + want)
+
+    def equal_int(self, got: int, want: int, label: str) -> None:
+        if got == want:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + label + ": got " + str(got) + " want " + str(want))
+
+    def report(self, suite: str) -> int:
+        print(suite + ": " + str(self.passed) + " passed, " + str(self.failed) + " failed")
+        if self.failed > 0:
+            return 1
+        return 0
+
+
+def hexval(c: str) -> int:
+    code: int = ord(c)
+    if code >= 48 and code <= 57:
+        return code - 48
+    if code >= 97 and code <= 102:
+        return code - 87
+    if code >= 65 and code <= 70:
+        return code - 55
+    return 0
+
+
+def hex_to_bytes(s: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i + 1 < len(s):
+        out.append(hexval(s[i]) * 16 + hexval(s[i + 1]))
+        i += 2
+    return out
+
+
+def bytes_to_hex(b: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    parts: list[str] = []
+    for x in b:
+        parts.append(digits[x >> 4] + digits[x & 15])
+    return "".join(parts)
+
+
+def script_dir() -> str:
+    """Directory of the running test script (tests/)."""
+    p: str = sys.argv[0]
+    cut: int = max(p.rfind("/"), p.rfind("\\"))
+    if cut < 0:
+        return "."
+    return p[0:cut]
+
+
+def read_lines(path: str) -> list[str]:
+    raw: str = fs.read_text(path)
+    out: list[str] = []
+    for line in raw.split("\n"):
+        if line.endswith("\r"):
+            line = line[0:len(line) - 1]
+        out.append(line)
+    return out
+
+
+class GoldCase:
+    """One case of a corpus file: wire hex, header summary and record lines."""
+
+    name: str
+    hexa: str
+    uhex: str
+    rhex: str
+    lines: list[str]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.hexa = ""
+        self.uhex = ""
+        self.rhex = ""
+        self.lines = []
+
+
+def load_cases(path: str) -> list[GoldCase]:
+    cases: list[GoldCase] = []
+    cur: GoldCase = GoldCase("")
+    open_case: bool = False
+    for line in read_lines(path):
+        if line.startswith("case "):
+            cur = GoldCase(line[5:])
+            open_case = True
+        elif line == "end":
+            if open_case:
+                cases.append(cur)
+                cur = GoldCase("")
+            open_case = False
+        elif line.startswith("hex "):
+            cur.hexa = line[4:]
+        elif line.startswith("uhex "):
+            cur.uhex = line[5:]
+        elif line.startswith("rhex "):
+            cur.rhex = line[5:]
+        elif line.startswith("hdr ") or line.startswith("q ") or line.startswith("an ") or line.startswith("ns ") or line.startswith("ar "):
+            cur.lines.append(line)
+    return cases
+
+
+def yn(b: bool) -> str:
+    if b:
+        return "1"
+    return "0"
+
+
+def summarize(m: Message) -> list[str]:
+    """The same lines the Go corpus generator prints for a message."""
+    out: list[str] = []
+    edns: str = "none"
+    if m.edns.present:
+        edns = str(m.edns.udp_size) + "," + yn(m.edns.dnssec_ok) + "," + str(m.edns.version)
+    out.append("hdr id=" + str(m.id) + " qr=" + yn(m.response) + " opcode=" + str(m.opcode) + " aa=" + yn(m.authoritative) + " tc=" + yn(m.truncated) + " rd=" + yn(m.recursion_desired) + " ra=" + yn(m.recursion_available) + " ad=" + yn(m.authentic_data) + " cd=" + yn(m.checking_disabled) + " rcode=" + str(full_rcode(m)) + " edns=" + edns)
+    for q in m.questions:
+        out.append("q " + q.name + "\t" + str(q.qtype) + "\t" + str(q.qclass))
+    for a in m.answers:
+        out.append("an " + record_text(a))
+    for n in m.authority:
+        out.append("ns " + record_text(n))
+    for r in m.additional:
+        out.append("ar " + record_text(r))
+    return out

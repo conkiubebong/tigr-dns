@@ -1,0 +1,120 @@
+"""Known-answer tests of the message codec against Go miekg/dns and Rust hickory-proto.
+
+Run from the repository root:  daomai run --path . tests/test_codec_golden.tg
+"""
+
+import sys
+
+from dns.message import parse_message, pack_message
+from _gold import Counter, GoldCase, load_cases, read_lines, hex_to_bytes, bytes_to_hex, script_dir, summarize
+
+
+def join(lines: list[str]) -> str:
+    return "\n".join(lines)
+
+
+def norm_go(lines: list[str]) -> list[str]:
+    """Undo two Go print quirks for RFC 3597 types: `CLASS1` for IN and lower-case hex.
+
+    BIND and dig print `IN` and upper-case hex (RFC 3597 section 5); so does tigr-dns.
+    """
+    out: list[str] = []
+    for line in lines:
+        if "\tTYPE" in line:
+            line = line.replace("\tCLASS1\t", "\tIN\t")
+            cut: int = line.find("\\#")
+            if cut >= 0:
+                line = line[0:cut] + line[cut:].upper()
+        out.append(line)
+    return out
+
+
+def check_go_corpus(c: Counter, dirpath: str) -> None:
+    cases: list[GoldCase] = load_cases(dirpath + "/golden/go_corpus.txt")
+    c.check(len(cases) >= 20, "go corpus has cases")
+    for case in cases:
+        wire: list[int] = hex_to_bytes(case.hexa)
+        res = parse_message(wire)
+        c.equal_text(res.error, "", "go/" + case.name + " parses")
+        if res.error != "":
+            continue
+        c.equal_text(join(summarize(res.message)), join(norm_go(case.lines)), "go/" + case.name + " fields and text")
+        packed = pack_message(res.message)
+        c.equal_text(packed[0], "", "go/" + case.name + " packs")
+        c.equal_text(bytes_to_hex(packed[1]), case.hexa, "go/" + case.name + " re-encodes to the same bytes")
+        plain = pack_message(res.message, False)
+        c.equal_text(bytes_to_hex(plain[1]), case.uhex, "go/" + case.name + " uncompressed bytes")
+
+
+def check_rust_corpus(c: Counter, dirpath: str) -> None:
+    go_cases: list[GoldCase] = load_cases(dirpath + "/golden/go_corpus.txt")
+    rs_cases: list[GoldCase] = load_cases(dirpath + "/golden/rust_corpus.txt")
+    c.equal_int(len(rs_cases), len(go_cases), "rust corpus case count")
+    i: int = 0
+    while i < len(rs_cases) and i < len(go_cases):
+        rc: GoldCase = rs_cases[i]
+        gc: GoldCase = go_cases[i]
+        c.equal_text(rc.name, gc.name, "rust case order")
+        if rc.rhex == "":
+            # hickory refuses zero-length record data outside UPDATE messages
+            c.equal_text(rc.name, "resp_unknown_types", "only the zero-length rdata case is rejected by hickory")
+            i += 1
+            continue
+        # hickory re-encoded the same logical message with its own compression layout
+        res = parse_message(hex_to_bytes(rc.rhex))
+        c.equal_text(res.error, "", "rust/" + rc.name + " parses")
+        if res.error == "":
+            c.equal_text(join(summarize(res.message)), join(norm_go(gc.lines)), "rust/" + rc.name + " decodes to the Go text")
+            # and our own re-encoding of the hickory bytes decodes identically (round trip)
+            packed = pack_message(res.message)
+            back = parse_message(packed[1])
+            c.equal_text(join(summarize(back.message)), join(norm_go(gc.lines)), "rust/" + rc.name + " survives re-encoding")
+        i += 1
+
+
+def check_malformed(c: Counter, dirpath: str) -> None:
+    n: int = 0
+    for line in read_lines(dirpath + "/golden/malformed.txt"):
+        if not line.startswith("mal "):
+            continue
+        parts: list[str] = line.split(" ")
+        name: str = parts[1]
+        go_ok: bool = parts[2] == "ok"
+        rs_ok: bool = parts[3] == "ok"
+        hexa: str = ""
+        if len(parts) > 4:
+            hexa = parts[4]
+        res = parse_message(hex_to_bytes(hexa))
+        ours: bool = res.error == ""
+        n += 1
+        if go_ok == rs_ok:
+            # both libraries agree: so must we
+            c.check(ours == go_ok, "malformed/" + name + " (Go and Rust agree: " + parts[2] + ", ours: " + res.error + ")")
+        else:
+            c.check(ours == _expected_when_split(name), "malformed/" + name + " (Go " + parts[2] + ", Rust " + parts[3] + "; documented decision)")
+    c.check(n >= 30, "malformed table loaded")
+
+
+def _expected_when_split(name: str) -> bool:
+    """Packets on which Go and Rust disagree: the documented decision of tigr-dns.
+
+    tigr-dns is strict, like hickory-proto, because a stub resolver must not
+    act on a packet it cannot fully account for: counts larger than the data,
+    forward pointers and zero-length A/MX/SOA data are all errors. It follows
+    Go and not Rust in rejecting an EDNS option that runs past the OPT rdata,
+    and follows Go and RFC 3597 (not hickory) in accepting zero-length data of
+    an unknown type.
+    """
+    return name == "unknown_type_empty"
+
+
+def main() -> int:
+    c: Counter = Counter()
+    dirpath: str = script_dir()
+    check_go_corpus(c, dirpath)
+    check_rust_corpus(c, dirpath)
+    check_malformed(c, dirpath)
+    return c.report("codec golden")
+
+
+sys.exit(main())

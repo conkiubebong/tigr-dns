@@ -1,0 +1,263 @@
+"""Domain names: presentation text, wire format and compression (RFC 1035 4.1.4).
+
+A name is held as text in presentation form: labels separated by dots with the
+RFC 4343 escapes `\\.`, `\\\\` and `\\DDD`. Every label byte is one character
+of code 0 to 255, so non-ASCII label bytes survive without any UTF-8
+interpretation. The root is ".". Comparison is ASCII case-insensitive.
+
+Decoding follows the rule that makes loops impossible: a compression pointer
+must refer to an offset strictly before the pointer itself. Together with the
+255-byte name limit and a cap on the number of pointers followed, a hostile
+message cannot make the decoder run long or forever.
+"""
+
+MAX_NAME_WIRE: int = 255
+MAX_LABEL: int = 63
+MAX_POINTERS: int = 127
+
+
+def ascii_lower(s: str) -> str:
+    """Lower-case ASCII letters only (DNS case folding; other bytes unchanged)."""
+    has_upper: bool = False
+    for ch in s:
+        c: int = ord(ch)
+        if c >= 65 and c <= 90:
+            has_upper = True
+            break
+    if not has_upper:
+        return s
+    out: list[str] = []
+    for ch2 in s:
+        c2: int = ord(ch2)
+        if c2 >= 65 and c2 <= 90:
+            out.append(chr(c2 + 32))
+        else:
+            out.append(ch2)
+    return "".join(out)
+
+
+def parse_name(name: str) -> tuple[bool, list[str]]:
+    """Split presentation text into label strings (escapes resolved).
+
+    Returns (ok, labels). The trailing dot is optional; "" and "." are the root
+    (no labels). `ok` is false for an empty inner label, a label over 63 bytes,
+    a bad escape or a wire length over 255.
+    """
+    labels: list[str] = []
+    n: int = len(name)
+    if n == 0 or name == ".":
+        return (True, labels)
+    cur: list[str] = []
+    wire: int = 1
+    i: int = 0
+    while i < n:
+        ch: str = name[i]
+        if ch == ".":
+            if len(cur) == 0:
+                return (False, [])
+            labels.append("".join(cur))
+            wire += len(cur) + 1
+            cur = []
+            i += 1
+            if i == n:
+                break
+            continue
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return (False, [])
+            d0: int = ord(name[i]) - 48
+            if d0 >= 0 and d0 <= 9:
+                if i + 2 >= n:
+                    return (False, [])
+                d1: int = ord(name[i + 1]) - 48
+                d2: int = ord(name[i + 2]) - 48
+                if d1 < 0 or d1 > 9 or d2 < 0 or d2 > 9:
+                    return (False, [])
+                value: int = d0 * 100 + d1 * 10 + d2
+                if value > 255:
+                    return (False, [])
+                cur.append(chr(value))
+                i += 3
+            else:
+                cur.append(name[i])
+                i += 1
+        else:
+            if ord(ch) > 255:
+                return (False, [])
+            cur.append(ch)
+            i += 1
+        if len(cur) > MAX_LABEL:
+            return (False, [])
+    if len(cur) > 0:
+        labels.append("".join(cur))
+        wire += len(cur) + 1
+    if wire > MAX_NAME_WIRE:
+        return (False, [])
+    return (True, labels)
+
+
+def _escape_label(label: str) -> str:
+    out: list[str] = []
+    for ch in label:
+        c: int = ord(ch)
+        if ch == "." or ch == "\\":
+            out.append("\\" + ch)
+        elif c <= 32 or c >= 127:
+            out.append("\\" + str(c // 100) + str((c // 10) % 10) + str(c % 10))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def labels_to_name(labels: list[str]) -> str:
+    """Presentation text (absolute, with trailing dot) for a label list."""
+    if len(labels) == 0:
+        return "."
+    out: list[str] = []
+    for label in labels:
+        out.append(_escape_label(label))
+    return ".".join(out) + "."
+
+
+def fqdn(name: str) -> str:
+    """The absolute form of `name` (adds the trailing dot when it is missing).
+
+    A trailing escaped dot (`a\\.`) is kept as part of the final label.
+    """
+    if name == "":
+        return "."
+    if not name.endswith("."):
+        return name + "."
+    # an odd number of backslashes before the final dot means the dot is escaped
+    k: int = len(name) - 2
+    slashes: int = 0
+    while k >= 0 and name[k] == "\\":
+        slashes += 1
+        k -= 1
+    if slashes % 2 == 1:
+        return name + "."
+    return name
+
+
+def canonical_name(name: str) -> str:
+    """Absolute, ASCII-lower-case form used as a cache and compare key."""
+    return ascii_lower(fqdn(name))
+
+
+def name_equal(a: str, b: str) -> bool:
+    """Case-insensitive name equality (`Example.COM` equals `example.com.`)."""
+    return canonical_name(a) == canonical_name(b)
+
+
+def is_valid_name(name: str) -> bool:
+    """True when `name` can be put on the wire."""
+    return parse_name(name)[0]
+
+
+def count_labels(name: str) -> int:
+    """Number of labels (the root has zero)."""
+    return len(parse_name(name)[1])
+
+
+def name_is_subdomain(child: str, parent: str) -> bool:
+    """True when `child` equals `parent` or lies below it."""
+    a: list[str] = parse_name(canonical_name(child))[1]
+    b: list[str] = parse_name(canonical_name(parent))[1]
+    if len(b) > len(a):
+        return False
+    offset: int = len(a) - len(b)
+    i: int = 0
+    while i < len(b):
+        if a[offset + i] != b[i]:
+            return False
+        i += 1
+    return True
+
+
+def pack_name(buf: list[int], name: str, comp: dict[str, int], point: bool, record: bool) -> str:
+    """Append the wire form of `name` to `buf`; returns an error text or "".
+
+    `comp` maps a suffix (exact case, as in Go miekg/dns, so a decoder gives
+    back the case the sender wrote) to the offset where it was written. With
+    `point` true a suffix found there becomes a 2-byte pointer. With `record`
+    true every suffix written at an offset below 0x4000 is remembered. Names in
+    record data where pointers are forbidden (SRV, unknown types; RFC 3597) use
+    point false and record true: later names may still point at them.
+    """
+    parsed: tuple[bool, list[str]] = parse_name(name)
+    if not parsed[0]:
+        return "invalid domain name"
+    labels: list[str] = parsed[1]
+    count: int = len(labels)
+    i: int = 0
+    while i < count:
+        if point or record:
+            key: str = labels_to_name(labels[i:])
+            if point and key in comp:
+                ptr: int = comp[key]
+                buf.append(192 | (ptr >> 8))
+                buf.append(ptr & 255)
+                return ""
+            if record and len(buf) < 16384 and key not in comp:
+                comp[key] = len(buf)
+        label: str = labels[i]
+        buf.append(len(label))
+        for ch in label:
+            buf.append(ord(ch))
+        i += 1
+    buf.append(0)
+    return ""
+
+
+def unpack_name(msg: list[int], off: int) -> tuple[str, str, int]:
+    """Read a name starting at `off`; returns (error, name, offset after the name).
+
+    The returned offset is the position after the name as written at `off`
+    (after the first pointer if one is used). `error` is "" on success.
+    """
+    size: int = len(msg)
+    labels: list[str] = []
+    pos: int = off
+    end: int = -1
+    wire: int = 1
+    jumps: int = 0
+    while True:
+        if pos >= size:
+            return ("name runs past end of message", "", 0)
+        b: int = msg[pos]
+        if b == 0:
+            pos += 1
+            break
+        top: int = b & 192
+        if top == 192:
+            if pos + 1 >= size:
+                return ("truncated compression pointer", "", 0)
+            target: int = (b & 63) * 256 + msg[pos + 1]
+            if end < 0:
+                end = pos + 2
+            if target >= pos:
+                return ("compression pointer does not point backwards", "", 0)
+            jumps += 1
+            if jumps > MAX_POINTERS:
+                return ("too many compression pointers", "", 0)
+            pos = target
+            continue
+        if top != 0:
+            return ("invalid label type", "", 0)
+        pos += 1
+        if pos + b > size:
+            return ("label runs past end of message", "", 0)
+        wire += b + 1
+        if wire > MAX_NAME_WIRE:
+            return ("name too long", "", 0)
+        chars: list[str] = []
+        j: int = 0
+        while j < b:
+            chars.append(chr(msg[pos + j]))
+            j += 1
+        labels.append("".join(chars))
+        pos += b
+    if end < 0:
+        end = pos
+    return ("", labels_to_name(labels), end)

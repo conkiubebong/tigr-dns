@@ -1,0 +1,908 @@
+"""DNS message model and wire codec (RFC 1035, 3596, 2782, 6891).
+
+Sans-IO: `pack_message` turns a `Message` into bytes, `parse_message` turns
+bytes into a `Message` or a descriptive error. Nothing here touches a socket.
+Bytes are plain `list[int]` values in 0..255.
+
+Record data is held decoded in the fields of `Record`:
+
+| type          | fields used                                                        |
+| ------------- | ------------------------------------------------------------------ |
+| A, AAAA       | `address` (text)                                                   |
+| NS CNAME PTR  | `target`                                                           |
+| MX            | `numbers[0]` preference, `target` exchange                         |
+| SRV           | `numbers` priority, weight, port; `target`                         |
+| SOA           | `target` mname, `rname`, `numbers` serial refresh retry expire min |
+| TXT           | `strings` (each string one character per byte, 0..255)             |
+| anything else | `rdata` (raw bytes, RFC 3597 opaque data)                          |
+
+The EDNS0 OPT pseudo record (RFC 6891) is not a `Record`: it lives in
+`Message.edns` and is added to or removed from the additional section by the
+codec, as Go miekg/dns (`IsEdns0`) and Rust hickory-proto (`Edns`) do.
+"""
+
+from ._ip import parse_ipv4, parse_ipv6, format_ipv4, format_ipv6
+from ._name import pack_name, unpack_name, canonical_name, name_equal, parse_name, labels_to_name
+
+TYPE_A: int = 1
+TYPE_NS: int = 2
+TYPE_CNAME: int = 5
+TYPE_SOA: int = 6
+TYPE_PTR: int = 12
+TYPE_MX: int = 15
+TYPE_TXT: int = 16
+TYPE_AAAA: int = 28
+TYPE_SRV: int = 33
+TYPE_OPT: int = 41
+TYPE_ANY: int = 255
+
+CLASS_IN: int = 1
+CLASS_CH: int = 3
+CLASS_ANY: int = 255
+
+RCODE_NOERROR: int = 0
+RCODE_FORMERR: int = 1
+RCODE_SERVFAIL: int = 2
+RCODE_NXDOMAIN: int = 3
+RCODE_NOTIMP: int = 4
+RCODE_REFUSED: int = 5
+RCODE_BADVERS: int = 16
+
+OPCODE_QUERY: int = 0
+OPCODE_STATUS: int = 2
+OPCODE_NOTIFY: int = 4
+OPCODE_UPDATE: int = 5
+
+EDNS_DO: int = 32768
+HEADER_SIZE: int = 12
+MAX_MESSAGE: int = 65535
+
+
+class Question:
+    """One entry of the question section."""
+
+    name: str
+    qtype: int
+    qclass: int
+
+    def __init__(self, name: str, qtype: int, qclass: int = 1) -> None:
+        self.name = name
+        self.qtype = qtype
+        self.qclass = qclass
+
+
+class Record:
+    """A resource record with decoded data (see the module table)."""
+
+    name: str
+    rtype: int
+    rclass: int
+    ttl: int
+    address: str
+    target: str
+    rname: str
+    numbers: list[int]
+    strings: list[str]
+    rdata: list[int]
+
+    def __init__(self, name: str, rtype: int, rclass: int = 1, ttl: int = 0) -> None:
+        self.name = name
+        self.rtype = rtype
+        self.rclass = rclass
+        self.ttl = ttl
+        self.address = ""
+        self.target = ""
+        self.rname = ""
+        self.numbers = []
+        self.strings = []
+        self.rdata = []
+
+
+class EdnsOption:
+    """One EDNS0 option: a 16-bit code and its opaque data."""
+
+    code: int
+    data: list[int]
+
+    def __init__(self, code: int, data: list[int]) -> None:
+        self.code = code
+        self.data = data
+
+
+class Edns:
+    """EDNS0 parameters of a message (RFC 6891). `present` false means no OPT record."""
+
+    present: bool
+    udp_size: int
+    ext_rcode: int
+    version: int
+    dnssec_ok: bool
+    options: list[EdnsOption]
+
+    def __init__(self) -> None:
+        self.present = False
+        self.udp_size = 1232
+        self.ext_rcode = 0
+        self.version = 0
+        self.dnssec_ok = False
+        self.options = []
+
+
+class Message:
+    """A DNS message. `rcode` holds only the 4 header bits; see `full_rcode`."""
+
+    id: int
+    response: bool
+    opcode: int
+    authoritative: bool
+    truncated: bool
+    recursion_desired: bool
+    recursion_available: bool
+    authentic_data: bool
+    checking_disabled: bool
+    rcode: int
+    questions: list[Question]
+    answers: list[Record]
+    authority: list[Record]
+    additional: list[Record]
+    edns: Edns
+
+    def __init__(self) -> None:
+        self.id = 0
+        self.response = False
+        self.opcode = 0
+        self.authoritative = False
+        self.truncated = False
+        self.recursion_desired = False
+        self.recursion_available = False
+        self.authentic_data = False
+        self.checking_disabled = False
+        self.rcode = 0
+        self.questions = []
+        self.answers = []
+        self.authority = []
+        self.additional = []
+        self.edns = Edns()
+
+
+class ParseResult:
+    """Outcome of `parse_message`: `error` is "" when `message` is valid."""
+
+    error: str
+    message: Message
+
+    def __init__(self, error: str, message: Message) -> None:
+        self.error = error
+        self.message = message
+
+
+class DnsError(Exception):
+    """Raised by the convenience wrappers; the core functions return error texts."""
+    pass
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def full_rcode(m: Message) -> int:
+    """The 12-bit response code: EDNS extended bits above the 4 header bits."""
+    if m.edns.present:
+        return m.edns.ext_rcode * 16 + m.rcode
+    return m.rcode
+
+
+def type_name(rtype: int) -> str:
+    """Mnemonic of a record type, or `TYPE<n>` (RFC 3597) for others."""
+    if rtype == 1:
+        return "A"
+    if rtype == 2:
+        return "NS"
+    if rtype == 5:
+        return "CNAME"
+    if rtype == 6:
+        return "SOA"
+    if rtype == 12:
+        return "PTR"
+    if rtype == 15:
+        return "MX"
+    if rtype == 16:
+        return "TXT"
+    if rtype == 28:
+        return "AAAA"
+    if rtype == 33:
+        return "SRV"
+    if rtype == 41:
+        return "OPT"
+    if rtype == 255:
+        return "ANY"
+    return "TYPE" + str(rtype)
+
+
+def class_name(rclass: int) -> str:
+    if rclass == 1:
+        return "IN"
+    if rclass == 3:
+        return "CH"
+    if rclass == 4:
+        return "HS"
+    if rclass == 254:
+        return "NONE"
+    if rclass == 255:
+        return "ANY"
+    return "CLASS" + str(rclass)
+
+
+def rcode_name(rcode: int) -> str:
+    if rcode == 0:
+        return "NOERROR"
+    if rcode == 1:
+        return "FORMERR"
+    if rcode == 2:
+        return "SERVFAIL"
+    if rcode == 3:
+        return "NXDOMAIN"
+    if rcode == 4:
+        return "NOTIMP"
+    if rcode == 5:
+        return "REFUSED"
+    if rcode == 16:
+        return "BADVERS"
+    return "RCODE" + str(rcode)
+
+
+def type_from_name(name: str) -> int:
+    """Record type number for a mnemonic such as `AAAA`; 0 when unknown."""
+    upper: str = name.upper()
+    i: int = 0
+    candidates: list[int] = [1, 2, 5, 6, 12, 15, 16, 28, 33, 41, 255]
+    while i < len(candidates):
+        if type_name(candidates[i]) == upper:
+            return candidates[i]
+        i += 1
+    if upper.startswith("TYPE"):
+        digits: str = upper[4:]
+        if len(digits) > 0 and len(digits) < 6:
+            value: int = 0
+            for ch in digits:
+                d: int = ord(ch) - 48
+                if d < 0 or d > 9:
+                    return 0
+                value = value * 10 + d
+            if value > 0 and value < 65536:
+                return value
+    return 0
+
+
+def _put16(buf: list[int], v: int) -> None:
+    buf.append((v >> 8) & 255)
+    buf.append(v & 255)
+
+
+def _put32(buf: list[int], v: int) -> None:
+    buf.append((v >> 24) & 255)
+    buf.append((v >> 16) & 255)
+    buf.append((v >> 8) & 255)
+    buf.append(v & 255)
+
+
+def _get16(msg: list[int], off: int) -> int:
+    return msg[off] * 256 + msg[off + 1]
+
+
+def _get32(msg: list[int], off: int) -> int:
+    return ((msg[off] * 256 + msg[off + 1]) * 256 + msg[off + 2]) * 256 + msg[off + 3]
+
+
+def clone_record(rr: Record) -> Record:
+    """An independent copy of a record (records inside lists cannot be moved out)."""
+    out: Record = Record(rr.name, rr.rtype, rr.rclass, rr.ttl)
+    out.address = rr.address
+    out.target = rr.target
+    out.rname = rr.rname
+    for n in rr.numbers:
+        out.numbers.append(n)
+    for s in rr.strings:
+        out.strings.append(s)
+    for b in rr.rdata:
+        out.rdata.append(b)
+    return out
+
+
+# ------------------------------------------------------------ constructors
+
+
+def a_record(name: str, ttl: int, address: str) -> Record:
+    rr: Record = Record(name, 1, 1, ttl)
+    rr.address = address
+    return rr
+
+
+def aaaa_record(name: str, ttl: int, address: str) -> Record:
+    rr: Record = Record(name, 28, 1, ttl)
+    rr.address = address
+    return rr
+
+
+def cname_record(name: str, ttl: int, target: str) -> Record:
+    rr: Record = Record(name, 5, 1, ttl)
+    rr.target = target
+    return rr
+
+
+def ns_record(name: str, ttl: int, target: str) -> Record:
+    rr: Record = Record(name, 2, 1, ttl)
+    rr.target = target
+    return rr
+
+
+def ptr_record(name: str, ttl: int, target: str) -> Record:
+    rr: Record = Record(name, 12, 1, ttl)
+    rr.target = target
+    return rr
+
+
+def mx_record(name: str, ttl: int, preference: int, exchange: str) -> Record:
+    rr: Record = Record(name, 15, 1, ttl)
+    rr.numbers.append(preference)
+    rr.target = exchange
+    return rr
+
+
+def txt_record(name: str, ttl: int, strings: list[str]) -> Record:
+    rr: Record = Record(name, 16, 1, ttl)
+    for s in strings:
+        rr.strings.append(s)
+    return rr
+
+
+def srv_record(name: str, ttl: int, priority: int, weight: int, port: int, target: str) -> Record:
+    rr: Record = Record(name, 33, 1, ttl)
+    rr.numbers.append(priority)
+    rr.numbers.append(weight)
+    rr.numbers.append(port)
+    rr.target = target
+    return rr
+
+
+def soa_record(name: str, ttl: int, mname: str, rname: str, serial: int, refresh: int, retry: int, expire: int, minimum: int) -> Record:
+    rr: Record = Record(name, 6, 1, ttl)
+    rr.target = mname
+    rr.rname = rname
+    rr.numbers.append(serial)
+    rr.numbers.append(refresh)
+    rr.numbers.append(retry)
+    rr.numbers.append(expire)
+    rr.numbers.append(minimum)
+    return rr
+
+
+def new_query(qid: int, name: str, qtype: int, qclass: int = 1, recursion_desired: bool = True, udp_size: int = 0) -> Message:
+    """A standard query. `udp_size` above 0 adds an EDNS0 OPT advertising that payload size."""
+    m: Message = Message()
+    m.id = qid
+    m.recursion_desired = recursion_desired
+    m.questions.append(Question(name, qtype, qclass))
+    if udp_size > 0:
+        m.edns.present = True
+        m.edns.udp_size = udp_size
+    return m
+
+
+# ------------------------------------------------------------------ encode
+
+
+def _pack_rdata(buf: list[int], rr: Record, comp: dict[str, int], compress: bool) -> str:
+    t: int = rr.rtype
+    if t == 1:
+        a4: list[int] = parse_ipv4(rr.address)
+        if len(a4) != 4:
+            return "invalid IPv4 address in A record"
+        for b in a4:
+            buf.append(b)
+        return ""
+    if t == 28:
+        a6: list[int] = parse_ipv6(rr.address)
+        if len(a6) != 16:
+            return "invalid IPv6 address in AAAA record"
+        for b6 in a6:
+            buf.append(b6)
+        return ""
+    if t == 2 or t == 5 or t == 12:
+        return pack_name(buf, rr.target, comp, compress, compress)
+    if t == 15:
+        if len(rr.numbers) != 1 or rr.numbers[0] < 0 or rr.numbers[0] > 65535:
+            return "invalid MX preference"
+        _put16(buf, rr.numbers[0])
+        return pack_name(buf, rr.target, comp, compress, compress)
+    if t == 6:
+        if len(rr.numbers) != 5:
+            return "SOA needs five numbers"
+        err: str = pack_name(buf, rr.target, comp, compress, compress)
+        if err != "":
+            return err
+        err = pack_name(buf, rr.rname, comp, compress, compress)
+        if err != "":
+            return err
+        for v in rr.numbers:
+            if v < 0 or v > 4294967295:
+                return "SOA number out of range"
+            _put32(buf, v)
+        return ""
+    if t == 33:
+        if len(rr.numbers) != 3:
+            return "SRV needs priority, weight and port"
+        for v3 in rr.numbers:
+            if v3 < 0 or v3 > 65535:
+                return "SRV number out of range"
+            _put16(buf, v3)
+        return pack_name(buf, rr.target, comp, False, compress)
+    if t == 16:
+        for s in rr.strings:
+            if len(s) > 255:
+                return "TXT string longer than 255 bytes"
+            buf.append(len(s))
+            for ch in s:
+                c: int = ord(ch)
+                if c > 255:
+                    return "TXT character above 255"
+                buf.append(c)
+        if len(rr.strings) == 0:
+            buf.append(0)
+        return ""
+    for rb in rr.rdata:
+        if rb < 0 or rb > 255:
+            return "raw rdata byte out of range"
+        buf.append(rb)
+    return ""
+
+
+def _pack_record(buf: list[int], rr: Record, comp: dict[str, int], compress: bool) -> str:
+    err: str = pack_name(buf, rr.name, comp, compress, compress)
+    if err != "":
+        return err
+    if rr.rtype < 0 or rr.rtype > 65535 or rr.rclass < 0 or rr.rclass > 65535:
+        return "type or class out of range"
+    if rr.ttl < 0 or rr.ttl > 4294967295:
+        return "ttl out of range"
+    _put16(buf, rr.rtype)
+    _put16(buf, rr.rclass)
+    _put32(buf, rr.ttl)
+    len_at: int = len(buf)
+    buf.append(0)
+    buf.append(0)
+    err = _pack_rdata(buf, rr, comp, compress)
+    if err != "":
+        return err
+    rdlen: int = len(buf) - len_at - 2
+    if rdlen > 65535:
+        return "rdata longer than 65535 bytes"
+    buf[len_at] = rdlen >> 8
+    buf[len_at + 1] = rdlen & 255
+    return ""
+
+
+def _pack_opt(buf: list[int], e: Edns, rcode_hi: int) -> str:
+    buf.append(0)
+    _put16(buf, 41)
+    _put16(buf, e.udp_size)
+    buf.append(rcode_hi)
+    buf.append(e.version)
+    flags: int = 0
+    if e.dnssec_ok:
+        flags = 32768
+    _put16(buf, flags)
+    len_at: int = len(buf)
+    buf.append(0)
+    buf.append(0)
+    for opt in e.options:
+        _put16(buf, opt.code)
+        if len(opt.data) > 65535:
+            return "EDNS option too long"
+        _put16(buf, len(opt.data))
+        for b in opt.data:
+            buf.append(b)
+    rdlen: int = len(buf) - len_at - 2
+    if rdlen > 65535:
+        return "OPT rdata too long"
+    buf[len_at] = rdlen >> 8
+    buf[len_at + 1] = rdlen & 255
+    return ""
+
+
+def pack_message(m: Message, compress: bool = True) -> tuple[str, list[int]]:
+    """Encode a message, with name compression unless `compress` is false; returns (error, bytes).
+
+    On error the bytes list is empty. Counts are the section lengths (plus 1
+    in the additional section when `m.edns.present`).
+    """
+    buf: list[int] = []
+    comp: dict[str, int] = {}
+    _put16(buf, m.id)
+    flags_hi: int = (m.opcode & 15) * 8
+    if m.response:
+        flags_hi += 128
+    if m.authoritative:
+        flags_hi += 4
+    if m.truncated:
+        flags_hi += 2
+    if m.recursion_desired:
+        flags_hi += 1
+    flags_lo: int = m.rcode & 15
+    if m.recursion_available:
+        flags_lo += 128
+    if m.authentic_data:
+        flags_lo += 32
+    if m.checking_disabled:
+        flags_lo += 16
+    buf.append(flags_hi)
+    buf.append(flags_lo)
+    extra: int = 0
+    if m.edns.present:
+        extra = 1
+    if len(m.questions) > 65535 or len(m.answers) > 65535 or len(m.authority) > 65535 or len(m.additional) + extra > 65535:
+        return ("too many records", [])
+    _put16(buf, len(m.questions))
+    _put16(buf, len(m.answers))
+    _put16(buf, len(m.authority))
+    _put16(buf, len(m.additional) + extra)
+    for q in m.questions:
+        err: str = pack_name(buf, q.name, comp, compress, compress)
+        if err != "":
+            return (err, [])
+        _put16(buf, q.qtype)
+        _put16(buf, q.qclass)
+    for rr in m.answers:
+        err2: str = _pack_record(buf, rr, comp, compress)
+        if err2 != "":
+            return (err2, [])
+    for rr2 in m.authority:
+        err3: str = _pack_record(buf, rr2, comp, compress)
+        if err3 != "":
+            return (err3, [])
+    for rr3 in m.additional:
+        err4: str = _pack_record(buf, rr3, comp, compress)
+        if err4 != "":
+            return (err4, [])
+    if m.edns.present:
+        err5: str = _pack_opt(buf, m.edns, m.edns.ext_rcode)
+        if err5 != "":
+            return (err5, [])
+    if len(buf) > MAX_MESSAGE:
+        return ("message longer than 65535 bytes", [])
+    return ("", buf)
+
+
+def pack_query(qid: int, name: str, qtype: int, udp_size: int = 0, recursion_desired: bool = True) -> list[int]:
+    """Wire bytes of a standard IN query; an empty list when `name` is invalid."""
+    r: tuple[str, list[int]] = pack_message(new_query(qid, name, qtype, 1, recursion_desired, udp_size))
+    return r[1]
+
+
+def pack_truncated(m: Message, limit: int) -> tuple[str, list[int]]:
+    """Encode for a transport limit (for example 512 on UDP without EDNS).
+
+    If the message is longer than `limit`, whole records are dropped from the
+    end (additional, then authority, then answers) until it fits, and the TC
+    bit is set when anything but the additional section lost a record.
+    """
+    first: tuple[str, list[int]] = pack_message(m)
+    if first[0] != "" or len(first[1]) <= limit:
+        return first
+    work: Message = Message()
+    work.id = m.id
+    work.response = m.response
+    work.opcode = m.opcode
+    work.authoritative = m.authoritative
+    work.truncated = m.truncated
+    work.recursion_desired = m.recursion_desired
+    work.recursion_available = m.recursion_available
+    work.authentic_data = m.authentic_data
+    work.checking_disabled = m.checking_disabled
+    work.rcode = m.rcode
+    work.edns = Edns()
+    work.edns.present = m.edns.present
+    work.edns.udp_size = m.edns.udp_size
+    work.edns.ext_rcode = m.edns.ext_rcode
+    work.edns.version = m.edns.version
+    work.edns.dnssec_ok = m.edns.dnssec_ok
+    for q in m.questions:
+        work.questions.append(Question(q.name, q.qtype, q.qclass))
+    n_ans: int = len(m.answers)
+    n_auth: int = len(m.authority)
+    n_add: int = len(m.additional)
+    while True:
+        work.answers = []
+        work.authority = []
+        work.additional = []
+        i: int = 0
+        while i < n_ans:
+            work.answers.append(clone_record(m.answers[i]))
+            i += 1
+        i = 0
+        while i < n_auth:
+            work.authority.append(clone_record(m.authority[i]))
+            i += 1
+        i = 0
+        while i < n_add:
+            work.additional.append(clone_record(m.additional[i]))
+            i += 1
+        out: tuple[str, list[int]] = pack_message(work)
+        if out[0] != "" or len(out[1]) <= limit:
+            return out
+        if n_add > 0:
+            n_add -= 1
+        elif n_auth > 0:
+            n_auth -= 1
+            work.truncated = True
+        elif n_ans > 0:
+            n_ans -= 1
+            work.truncated = True
+        else:
+            work.truncated = True
+            return pack_message(work)
+
+
+# ------------------------------------------------------------------ decode
+
+
+def _unpack_rdata(msg: list[int], off: int, end: int, rr: Record) -> str:
+    t: int = rr.rtype
+    size: int = end - off
+    if t == 1:
+        if size != 4:
+            return "bad A rdata length"
+        rr.address = format_ipv4(msg[off:end])
+        return ""
+    if t == 28:
+        if size != 16:
+            return "bad AAAA rdata length"
+        rr.address = format_ipv6(msg[off:end])
+        return ""
+    if t == 2 or t == 5 or t == 12:
+        r: tuple[str, str, int] = unpack_name(msg, off)
+        if r[0] != "":
+            return r[0]
+        if r[2] != end:
+            return "name does not fill rdata"
+        rr.target = r[1]
+        return ""
+    if t == 15:
+        if size < 3:
+            return "bad MX rdata length"
+        rr.numbers.append(_get16(msg, off))
+        r2: tuple[str, str, int] = unpack_name(msg, off + 2)
+        if r2[0] != "":
+            return r2[0]
+        if r2[2] != end:
+            return "name does not fill rdata"
+        rr.target = r2[1]
+        return ""
+    if t == 33:
+        if size < 7:
+            return "bad SRV rdata length"
+        rr.numbers.append(_get16(msg, off))
+        rr.numbers.append(_get16(msg, off + 2))
+        rr.numbers.append(_get16(msg, off + 4))
+        r3: tuple[str, str, int] = unpack_name(msg, off + 6)
+        if r3[0] != "":
+            return r3[0]
+        if r3[2] != end:
+            return "name does not fill rdata"
+        rr.target = r3[1]
+        return ""
+    if t == 6:
+        s1: tuple[str, str, int] = unpack_name(msg, off)
+        if s1[0] != "":
+            return s1[0]
+        if s1[2] > end:
+            return "SOA mname past rdata"
+        s2: tuple[str, str, int] = unpack_name(msg, s1[2])
+        if s2[0] != "":
+            return s2[0]
+        if s2[2] + 20 != end:
+            return "bad SOA rdata length"
+        rr.target = s1[1]
+        rr.rname = s2[1]
+        p: int = s2[2]
+        k: int = 0
+        while k < 5:
+            rr.numbers.append(_get32(msg, p))
+            p += 4
+            k += 1
+        return ""
+    if t == 16:
+        p2: int = off
+        if size == 0:
+            return "empty TXT rdata"
+        while p2 < end:
+            ln: int = msg[p2]
+            p2 += 1
+            if p2 + ln > end:
+                return "TXT string runs past rdata"
+            chars: list[str] = []
+            j: int = 0
+            while j < ln:
+                chars.append(chr(msg[p2 + j]))
+                j += 1
+            rr.strings.append("".join(chars))
+            p2 += ln
+        return ""
+    rr.rdata = msg[off:end]
+    return ""
+
+
+def _unpack_edns(msg: list[int], off: int, end: int, e: Edns, rclass: int, ttl: int) -> str:
+    e.present = True
+    e.udp_size = rclass
+    e.ext_rcode = (ttl >> 24) & 255
+    e.version = (ttl >> 16) & 255
+    e.dnssec_ok = (ttl & 32768) != 0
+    p: int = off
+    while p < end:
+        if p + 4 > end:
+            return "truncated EDNS option header"
+        code: int = _get16(msg, p)
+        ln: int = _get16(msg, p + 2)
+        p += 4
+        if p + ln > end:
+            return "EDNS option runs past rdata"
+        e.options.append(EdnsOption(code, msg[p:p + ln]))
+        p += ln
+    return ""
+
+
+def parse_message(msg: list[int]) -> ParseResult:
+    """Decode a message; `error` is "" on success.
+
+    Rejected: short header, counts that cannot fit the remaining bytes, any
+    name error (bad label type, truncation, forward or looping pointers, names
+    over 255 bytes), rdata whose declared length disagrees with its content,
+    an OPT record outside the additional section or more than one OPT.
+    Bytes after the last record are ignored, as Go and Rust do.
+    """
+    m: Message = Message()
+    size: int = len(msg)
+    if size < 12:
+        return ParseResult("message shorter than the 12 byte header", m)
+    m.id = _get16(msg, 0)
+    hi: int = msg[2]
+    lo: int = msg[3]
+    m.response = (hi & 128) != 0
+    m.opcode = (hi >> 3) & 15
+    m.authoritative = (hi & 4) != 0
+    m.truncated = (hi & 2) != 0
+    m.recursion_desired = (hi & 1) != 0
+    m.recursion_available = (lo & 128) != 0
+    m.authentic_data = (lo & 32) != 0
+    m.checking_disabled = (lo & 16) != 0
+    m.rcode = lo & 15
+    qd: int = _get16(msg, 4)
+    an: int = _get16(msg, 6)
+    ns: int = _get16(msg, 8)
+    ar: int = _get16(msg, 10)
+    # every question needs at least 5 bytes and every record at least 11
+    if qd * 5 + (an + ns + ar) * 11 > size - 12:
+        return ParseResult("record counts exceed message size", m)
+    off: int = 12
+    i: int = 0
+    while i < qd:
+        nm: tuple[str, str, int] = unpack_name(msg, off)
+        if nm[0] != "":
+            return ParseResult(nm[0], m)
+        off = nm[2]
+        if off + 4 > size:
+            return ParseResult("truncated question", m)
+        m.questions.append(Question(nm[1], _get16(msg, off), _get16(msg, off + 2)))
+        off += 4
+        i += 1
+    section: int = 0
+    while section < 3:
+        count: int = an
+        if section == 1:
+            count = ns
+        elif section == 2:
+            count = ar
+        j: int = 0
+        while j < count:
+            rn: tuple[str, str, int] = unpack_name(msg, off)
+            if rn[0] != "":
+                return ParseResult(rn[0], m)
+            off = rn[2]
+            if off + 10 > size:
+                return ParseResult("truncated record header", m)
+            rtype: int = _get16(msg, off)
+            rclass: int = _get16(msg, off + 2)
+            ttl: int = _get32(msg, off + 4)
+            rdlen: int = _get16(msg, off + 8)
+            off += 10
+            rdend: int = off + rdlen
+            if rdend > size:
+                return ParseResult("rdata runs past end of message", m)
+            if rtype == 41:
+                if section != 2:
+                    return ParseResult("OPT record outside the additional section", m)
+                if m.edns.present:
+                    return ParseResult("more than one OPT record", m)
+                if rn[1] != ".":
+                    return ParseResult("OPT owner name is not the root", m)
+                e1: str = _unpack_edns(msg, off, rdend, m.edns, rclass, ttl)
+                if e1 != "":
+                    return ParseResult(e1, m)
+            else:
+                rr: Record = Record(rn[1], rtype, rclass, ttl)
+                e2: str = _unpack_rdata(msg, off, rdend, rr)
+                if e2 != "":
+                    return ParseResult(e2, m)
+                if section == 0:
+                    m.answers.append(rr)
+                elif section == 1:
+                    m.authority.append(rr)
+                else:
+                    m.additional.append(rr)
+            off = rdend
+            j += 1
+        section += 1
+    return ParseResult("", m)
+
+
+def unpack_message(msg: list[int]) -> Message:
+    """Like `parse_message` but raises `DnsError` on bad input."""
+    r: ParseResult = parse_message(msg)
+    if r.error != "":
+        raise DnsError(r.error)
+    return r.message
+
+
+# --------------------------------------------------------------- formatting
+
+
+def _quote_txt(s: str) -> str:
+    out: list[str] = ["\""]
+    for ch in s:
+        c: int = ord(ch)
+        if ch == "\"" or ch == "\\":
+            out.append("\\" + ch)
+        elif c < 32 or c > 126:
+            out.append("\\" + str(c // 100) + str((c // 10) % 10) + str(c % 10))
+        else:
+            out.append(ch)
+    out.append("\"")
+    return "".join(out)
+
+
+def record_data_text(rr: Record) -> str:
+    """Zone-file presentation of the record data (the part after the type)."""
+    t: int = rr.rtype
+    if t == 1 or t == 28:
+        return rr.address
+    if t == 2 or t == 5 or t == 12:
+        return rr.target
+    if t == 15:
+        return str(rr.numbers[0]) + " " + rr.target
+    if t == 33:
+        return str(rr.numbers[0]) + " " + str(rr.numbers[1]) + " " + str(rr.numbers[2]) + " " + rr.target
+    if t == 6:
+        parts: list[str] = [rr.target, rr.rname]
+        for v in rr.numbers:
+            parts.append(str(v))
+        return " ".join(parts)
+    if t == 16:
+        quoted: list[str] = []
+        for s in rr.strings:
+            quoted.append(_quote_txt(s))
+        return " ".join(quoted)
+    hexs: list[str] = []
+    digits: str = "0123456789ABCDEF"
+    for b in rr.rdata:
+        hexs.append(digits[b >> 4] + digits[b & 15])
+    return "\\# " + str(len(rr.rdata)) + " " + "".join(hexs)
+
+
+def record_text(rr: Record) -> str:
+    """`name TAB ttl TAB IN TAB TYPE TAB data`, the layout of Go `RR.String()`."""
+    return rr.name + "\t" + str(rr.ttl) + "\t" + class_name(rr.rclass) + "\t" + type_name(rr.rtype) + "\t" + record_data_text(rr)
+
+
+def question_matches(q: Question, name: str, qtype: int, qclass: int) -> bool:
+    """Case-insensitive question comparison used to validate responses."""
+    return q.qtype == qtype and q.qclass == qclass and name_equal(q.name, name)

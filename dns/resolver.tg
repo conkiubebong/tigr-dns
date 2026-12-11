@@ -1,0 +1,559 @@
+"""Stub resolver state machine (sans-IO).
+
+The resolver never opens a socket and never reads a clock. A driver (see
+`dns.net_adapter`, or the test replayer) loops:
+
+    lk = r.lookup_host("example.com", now_ms)
+    while not lk.done:
+        act = r.next_action(lk, now_ms)
+        if act.kind == ACT_SEND:    # send act.data to act.server (UDP datagram, or TCP with
+            ...                     # the 2-byte length already included when act.tcp)
+        # then feed what happened:
+        #   r.on_datagram(lk, bytes, source, now_ms)  for a UDP reply
+        #   r.on_stream_message(lk, bytes, now_ms)    for one TCP message (unframed)
+        #   r.on_timeout(lk, now_ms)                  when act.deadline_ms passed
+        #   r.on_io_error(lk, now_ms)                 for connect or send failures
+    result = lk.result
+
+Decisions follow the Go resolver (net/dnsclient_unix.go) and are checked against
+it: candidate names from `ndots` and the search list; for each candidate, each
+of `attempts` rounds over every server; UDP, then TCP on a truncated reply;
+NXDOMAIN and empty answers end a name at once, SERVFAIL, REFUSED, lame
+referrals and timeouts move on to the next server; forged or unrelated packets
+(wrong id, wrong question, wrong source) are ignored until the timeout.
+
+Beyond Go: answers are accepted only from the CNAME chain that starts at the
+question name (an unrelated A record in a reply is dropped), a chain the server
+did not complete is followed with a new query up to `max_cname_depth`, and
+validated replies are cached by TTL.
+"""
+
+from .message import (
+    Message, Record, ParseResult, Edns, Question, parse_message, pack_message, clone_record, full_rcode, new_query,
+    TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_PTR, TYPE_ANY, RCODE_SERVFAIL,
+)
+from ._name import ascii_lower, name_equal, fqdn, canonical_name
+from ._ip import parse_ip, split_zone, reverse_name
+from .config import (
+    ResolverConfig, HostsTable, name_list, is_domain_name, hosts_lookup_addrs, hosts_lookup_names,
+    hosts_canonical_name, split_host_port,
+)
+from .cache import Cache, CacheHit, cache_key, cache_get, cache_put
+
+ACT_SEND: int = 1
+ACT_WAIT: int = 2
+ACT_DONE: int = 3
+
+STATUS_OK: int = 0
+STATUS_NXDOMAIN: int = 1
+STATUS_NODATA: int = 2
+STATUS_TIMEOUT: int = 3
+STATUS_SERVFAIL: int = 4
+STATUS_BAD_RESPONSE: int = 5
+STATUS_INVALID_NAME: int = 6
+STATUS_IO_ERROR: int = 7
+STATUS_TOO_DEEP: int = 8
+
+_ST_NEW: int = 0
+_ST_NEED_SEND: int = 1
+_ST_WAITING: int = 2
+_ST_DONE: int = 3
+
+
+def status_text(status: int) -> str:
+    if status == 0:
+        return "ok"
+    if status == 1:
+        return "no such host"
+    if status == 2:
+        return "no data"
+    if status == 3:
+        return "i/o timeout"
+    if status == 4:
+        return "server misbehaving"
+    if status == 5:
+        return "invalid DNS response"
+    if status == 6:
+        return "invalid domain name"
+    if status == 7:
+        return "network error"
+    if status == 8:
+        return "too many CNAME redirections"
+    return "unknown"
+
+
+def is_not_found(status: int) -> bool:
+    """True for the two definitive "nothing there" answers (NXDOMAIN and NODATA)."""
+    return status == 1 or status == 2
+
+
+class Action:
+    """What the driver must do next. `data` is the packet to send for ACT_SEND.
+
+    For TCP (`tcp` true) `data` already carries the 2-byte length prefix.
+    `server` is `host:port`. `deadline_ms` is when to call `on_timeout`.
+    """
+
+    kind: int
+    tcp: bool
+    server: str
+    data: list[int]
+    deadline_ms: int
+
+    def __init__(self, kind: int, tcp: bool, server: str, data: list[int], deadline_ms: int) -> None:
+        self.kind = kind
+        self.tcp = tcp
+        self.server = server
+        self.data = data
+        self.deadline_ms = deadline_ms
+
+
+class LookupResult:
+    """Outcome of a finished lookup.
+
+    `records` are the final answers of the requested type(s), `chain` the CNAME
+    records that led to them, `canonical` the final owner name, `addresses` the
+    A/AAAA texts (or PTR names in `names`). `ttl_s` is the smallest TTL used.
+    """
+
+    status: int
+    error: str
+    records: list[Record]
+    chain: list[Record]
+    addresses: list[str]
+    names: list[str]
+    canonical: str
+    ttl_s: int
+    from_cache: bool
+    from_hosts: bool
+    queries_sent: int
+
+    def __init__(self) -> None:
+        self.status = 0
+        self.error = ""
+        self.records = []
+        self.chain = []
+        self.addresses = []
+        self.names = []
+        self.canonical = ""
+        self.ttl_s = 0
+        self.from_cache = False
+        self.from_hosts = False
+        self.queries_sent = 0
+
+
+class Lookup:
+    """One in-flight lookup. Create with `Resolver.lookup*`, drive with the Resolver methods."""
+
+    orig: str
+    qtypes: list[int]
+    cands: list[str]
+    ci: int
+    ti: int
+    qname: str
+    depth: int
+    chain: list[Record]
+    tries: int
+    server_off: int
+    tcp: bool
+    state: int
+    qid: int
+    deadline_ms: int
+    server: str
+    wire: list[int]
+    err_status: int
+    err_text: str
+    rooted_cand: str
+    cache_hit_any: bool
+    done: bool
+    result: LookupResult
+
+    def __init__(self, orig: str, qtypes: list[int]) -> None:
+        self.orig = orig
+        self.qtypes = qtypes
+        self.cands = []
+        self.ci = 0
+        self.ti = 0
+        self.qname = ""
+        self.depth = 0
+        self.chain = []
+        self.tries = 0
+        self.server_off = 0
+        self.tcp = False
+        self.state = 0
+        self.qid = 0
+        self.deadline_ms = 0
+        self.server = ""
+        self.wire = []
+        self.err_status = -1
+        self.err_text = ""
+        self.rooted_cand = ""
+        self.cache_hit_any = False
+        self.done = False
+        self.result = LookupResult()
+
+
+class Resolver:
+    """Configuration, hosts table, cache and id generator shared by all lookups."""
+
+    conf: ResolverConfig
+    hosts: HostsTable
+    cache: Cache
+    rng: int
+    soffset: int
+
+    def __init__(self, conf: ResolverConfig, hosts: HostsTable, seed: int = 1) -> None:
+        self.conf = conf
+        self.hosts = hosts
+        self.cache = Cache(conf.cache_size, conf.min_ttl_s, conf.max_ttl_s)
+        self.rng = seed % 2147483648
+        if self.rng == 0:
+            self.rng = 1
+        self.soffset = 0
+
+
+def reseed(r: Resolver, entropy: int) -> None:
+    """Mix caller-supplied entropy (clock, OS random) into the id generator."""
+    r.rng = (r.rng * 31 + entropy) % 2147483648
+    if r.rng == 0:
+        r.rng = 1
+
+
+def _next_id(r: Resolver) -> int:
+    # two steps of a 31-bit LCG; the middle bits feed the 16-bit id
+    r.rng = (r.rng * 1103515245 + 12345) % 2147483648
+    hi: int = (r.rng >> 8) & 255
+    r.rng = (r.rng * 1103515245 + 12345) % 2147483648
+    lo: int = (r.rng >> 8) & 255
+    return hi * 256 + lo
+
+
+# ------------------------------------------------------------- starting
+
+
+def _finish(lk: Lookup, status: int, error: str) -> None:
+    lk.done = True
+    lk.state = 3
+    lk.result.status = status
+    lk.result.error = error
+    if status != 0 and error == "":
+        lk.result.error = status_text(status)
+
+
+def lookup(r: Resolver, name: str, qtype: int, now_ms: int) -> Lookup:
+    """Resolve one record type for `name` through the search list and cache (no hosts file)."""
+    lk: Lookup = Lookup(name, [qtype])
+    _begin(r, lk, name, now_ms)
+    return lk
+
+
+def lookup_host(r: Resolver, name: str, now_ms: int) -> Lookup:
+    """Addresses for a host name: an IP literal, the hosts file, then A and AAAA queries."""
+    lk: Lookup = Lookup(name, [TYPE_A, TYPE_AAAA])
+    literal: str = split_zone(name)[0]
+    if len(parse_ip(literal)) > 0:
+        lk.result.addresses.append(name)
+        lk.result.from_hosts = True
+        _finish(lk, 0, "")
+        return lk
+    if r.conf.hosts_first:
+        found: list[str] = hosts_lookup_addrs(r.hosts, name)
+        if len(found) > 0:
+            for a in found:
+                lk.result.addresses.append(a)
+            lk.result.canonical = hosts_canonical_name(r.hosts, name)
+            lk.result.from_hosts = True
+            _finish(lk, 0, "")
+            return lk
+    _begin(r, lk, name, now_ms)
+    return lk
+
+
+def lookup_addr(r: Resolver, addr: str, now_ms: int) -> Lookup:
+    """Names for an IP address text: the hosts file, then a PTR query under in-addr.arpa/ip6.arpa."""
+    lk: Lookup = Lookup(addr, [TYPE_PTR])
+    if r.conf.hosts_first:
+        found: list[str] = hosts_lookup_names(r.hosts, addr)
+        if len(found) > 0:
+            for n in found:
+                lk.result.names.append(n)
+            lk.result.from_hosts = True
+            _finish(lk, 0, "")
+            return lk
+    arpa: str = reverse_name(addr)
+    if arpa == "":
+        _finish(lk, 6, "invalid IP address")
+        return lk
+    _begin(r, lk, arpa, now_ms)
+    return lk
+
+
+def _begin(r: Resolver, lk: Lookup, name: str, now_ms: int) -> None:
+    if not is_domain_name(name):
+        _finish(lk, 1, "no such host")
+        return
+    lk.cands = name_list(r.conf, name)
+    if len(lk.cands) == 0:
+        _finish(lk, 1, "no such host")
+        return
+    lk.rooted_cand = fqdn(name)
+    lk.ci = 0
+    lk.ti = 0
+    _start_exchange(r, lk, lk.cands[0], now_ms)
+
+
+def _start_exchange(r: Resolver, lk: Lookup, qname: str, now_ms: int) -> None:
+    """Begin resolving (qname, current type): cache first, then the network."""
+    lk.qname = qname
+    lk.tries = 0
+    lk.tcp = r.conf.use_tcp
+    lk.state = 1
+    if r.conf.rotate:
+        lk.server_off = r.soffset
+        r.soffset += 1
+    else:
+        lk.server_off = 0
+    hit: CacheHit = cache_get(r.cache, cache_key(qname, lk.qtypes[lk.ti]), now_ms)
+    if hit.found:
+        lk.result.from_cache = True
+        _outcome(r, lk, hit.msg, now_ms, True)
+
+
+# --------------------------------------------------------------- driving
+
+
+def next_action(r: Resolver, lk: Lookup, now_ms: int) -> Action:
+    """The next thing to do for `lk`. Returns ACT_DONE once `lk.done`."""
+    if lk.done:
+        return Action(3, False, "", [], 0)
+    if lk.state == 2:
+        if now_ms >= lk.deadline_ms:
+            on_timeout(r, lk, now_ms)
+            return next_action(r, lk, now_ms)
+        return Action(2, lk.tcp, lk.server, [], lk.deadline_ms)
+    nserv: int = len(r.conf.servers)
+    lk.server = r.conf.servers[(lk.server_off + lk.tries) % nserv]
+    lk.qid = _next_id(r)
+    q: Message = new_query(lk.qid, lk.qname, lk.qtypes[lk.ti], 1, True, r.conf.edns_size)
+    q.authentic_data = r.conf.trust_ad
+    packed: tuple[str, list[int]] = pack_message(q)
+    if packed[0] != "":
+        _finish(lk, 6, "invalid domain name")
+        return Action(3, False, "", [], 0)
+    lk.wire = packed[1]
+    lk.deadline_ms = now_ms + r.conf.timeout_ms
+    lk.state = 2
+    lk.result.queries_sent += 1
+    if lk.tcp:
+        framed: list[int] = []
+        framed.append(len(lk.wire) >> 8)
+        framed.append(len(lk.wire) & 255)
+        for b in lk.wire:
+            framed.append(b)
+        return Action(1, True, lk.server, framed, lk.deadline_ms)
+    return Action(1, False, lk.server, lk.wire, lk.deadline_ms)
+
+
+def _same_server(a: str, b: str) -> bool:
+    ha: tuple[str, int] = split_host_port(a)
+    hb: tuple[str, int] = split_host_port(b)
+    if ha[1] != hb[1]:
+        return False
+    pa: list[int] = parse_ip(split_zone(ha[0])[0])
+    pb: list[int] = parse_ip(split_zone(hb[0])[0])
+    if len(pa) == 0 or len(pa) != len(pb):
+        return ha[0] == hb[0]
+    i: int = 0
+    while i < len(pa):
+        if pa[i] != pb[i]:
+            return False
+        i += 1
+    return True
+
+
+def _check_reply(lk: Lookup, res: ParseResult) -> bool:
+    """Is this the reply to the question in flight? (id, QR bit, opcode, single matching question)"""
+    if res.error != "":
+        return False
+    m: Message = res.message
+    if not m.response or m.id != lk.qid or m.opcode != 0:
+        return False
+    if len(m.questions) != 1:
+        return False
+    q: Question = m.questions[0]
+    return q.qtype == lk.qtypes[lk.ti] and q.qclass == 1 and name_equal(q.name, lk.qname)
+
+
+def on_datagram(r: Resolver, lk: Lookup, data: list[int], source: str, now_ms: int) -> bool:
+    """Feed a UDP datagram. Returns true when it was the awaited reply.
+
+    Anything else (garbage, wrong id, other question, other source) is ignored
+    and the lookup keeps waiting for its deadline, so a forged packet cannot
+    end the wait early (Go issue 13281).
+    """
+    if lk.done or lk.state != 2 or lk.tcp:
+        return False
+    if source != "" and not _same_server(source, lk.server):
+        return False
+    res: ParseResult = parse_message(data)
+    if not _check_reply(lk, res):
+        return False
+    if res.message.truncated and not r.conf.use_tcp:
+        lk.tcp = True
+        lk.state = 1
+        return True
+    _handle_reply(r, lk, res.message, now_ms)
+    return True
+
+
+def on_stream_message(r: Resolver, lk: Lookup, data: list[int], now_ms: int) -> bool:
+    """Feed one complete TCP message (length prefix removed). A bad reply fails the server."""
+    if lk.done or lk.state != 2 or not lk.tcp:
+        return False
+    res: ParseResult = parse_message(data)
+    if not _check_reply(lk, res):
+        _server_failed(r, lk, 5, "invalid DNS response", now_ms)
+        return True
+    _handle_reply(r, lk, res.message, now_ms)
+    return True
+
+
+def on_timeout(r: Resolver, lk: Lookup, now_ms: int) -> None:
+    """The deadline passed without a valid reply."""
+    if lk.done or lk.state != 2:
+        return
+    _server_failed(r, lk, 3, "i/o timeout", now_ms)
+
+
+def on_io_error(r: Resolver, lk: Lookup, now_ms: int) -> None:
+    """Connecting or sending to the current server failed."""
+    if lk.done or lk.state != 2:
+        return
+    _server_failed(r, lk, 7, "network error", now_ms)
+
+
+# -------------------------------------------------------------- outcomes
+
+
+def _server_failed(r: Resolver, lk: Lookup, status: int, text: str, now_ms: int) -> None:
+    """This server gave no usable answer: next server, next round, or give up on this question."""
+    lk.err_status = status
+    lk.err_text = text
+    lk.tries += 1
+    if lk.tries >= r.conf.attempts * len(r.conf.servers):
+        _question_done(r, lk, status, text, now_ms, False)
+        return
+    lk.tcp = r.conf.use_tcp
+    lk.state = 1
+
+
+def _record_error(lk: Lookup, status: int, text: str) -> None:
+    """Keep the first error, but let the as-is name's error win (Go: prefer the original name)."""
+    if lk.err_status < 0 or lk.cands[lk.ci] == lk.rooted_cand:
+        lk.err_status = status
+        lk.err_text = text
+
+
+def _question_done(r: Resolver, lk: Lookup, status: int, text: str, now_ms: int, got_answers: bool) -> None:
+    """The current (candidate, type) is finished; move to the next type, candidate, or end."""
+    if not got_answers:
+        _record_error(lk, status, text)
+    lk.chain = []
+    lk.depth = 0
+    lk.ti += 1
+    if lk.ti < len(lk.qtypes):
+        _start_exchange(r, lk, lk.cands[lk.ci], now_ms)
+        return
+    # all types for this candidate are done
+    if len(lk.result.records) > 0 or len(lk.result.names) > 0:
+        _success(lk)
+        return
+    lk.ti = 0
+    lk.ci += 1
+    if lk.ci < len(lk.cands):
+        _start_exchange(r, lk, lk.cands[lk.ci], now_ms)
+        return
+    st: int = lk.err_status
+    if st < 0:
+        st = 1
+    _finish(lk, st, "")
+
+
+def _success(lk: Lookup) -> None:
+    lk.result.ttl_s = -1
+    for rr in lk.result.records:
+        if lk.result.ttl_s < 0 or rr.ttl < lk.result.ttl_s:
+            lk.result.ttl_s = rr.ttl
+        if rr.rtype == TYPE_A or rr.rtype == TYPE_AAAA:
+            lk.result.addresses.append(rr.address)
+        elif rr.rtype == TYPE_PTR:
+            lk.result.names.append(rr.target)
+    if lk.result.ttl_s < 0:
+        lk.result.ttl_s = 0
+    _finish(lk, 0, "")
+
+
+def _handle_reply(r: Resolver, lk: Lookup, msg: Message, now_ms: int) -> None:
+    """A validated reply arrived from the network: classify, cache, and continue."""
+    _outcome(r, lk, msg, now_ms, False)
+
+
+def _outcome(r: Resolver, lk: Lookup, msg: Message, now_ms: int, cached: bool) -> None:
+    rc: int = full_rcode(msg)
+    qtype: int = lk.qtypes[lk.ti]
+    key: str = cache_key(lk.qname, qtype)
+    if rc == 3:
+        if not cached:
+            cache_put(r.cache, key, msg, now_ms)
+        _question_done(r, lk, 1, "no such host", now_ms, False)
+        return
+    if rc == 0 and not msg.authoritative and not msg.recursion_available and len(msg.answers) == 0 and len(msg.additional) == 0 and not msg.edns.present:
+        _server_failed(r, lk, 4, "lame referral", now_ms)
+        return
+    if rc != 0:
+        if rc == 2:
+            _server_failed(r, lk, 4, "server misbehaving (SERVFAIL)", now_ms)
+        else:
+            _server_failed(r, lk, 4, "server misbehaving (rcode " + str(rc) + ")", now_ms)
+        return
+    # NOERROR: walk the CNAME chain from the question name
+    owner: str = lk.qname
+    steps: int = 0
+    moved: bool = True
+    while moved and qtype != TYPE_CNAME:
+        moved = False
+        for rr in msg.answers:
+            if rr.rtype == TYPE_CNAME and name_equal(rr.name, owner):
+                owner = rr.target
+                lk.chain.append(clone_record(rr))
+                moved = True
+                break
+        steps += 1
+        if steps > 16:
+            _question_done(r, lk, 8, "CNAME loop", now_ms, False)
+            return
+    found: int = 0
+    for rr2 in msg.answers:
+        if name_equal(rr2.name, owner) and (rr2.rtype == qtype or qtype == TYPE_ANY):
+            lk.result.records.append(clone_record(rr2))
+            found += 1
+    if found > 0:
+        if not cached:
+            cache_put(r.cache, key, msg, now_ms)
+        lk.result.canonical = owner
+        for c in lk.chain:
+            lk.result.chain.append(clone_record(c))
+        _question_done(r, lk, 0, "", now_ms, True)
+        return
+    if not name_equal(owner, lk.qname):
+        # the server gave a CNAME chain but not its end: ask for the target ourselves
+        lk.depth += 1
+        if lk.depth > r.conf.max_cname_depth:
+            _question_done(r, lk, 8, "too many CNAME redirections", now_ms, False)
+            return
+        _start_exchange(r, lk, owner, now_ms)
+        return
+    # NOERROR without data of this type (NODATA)
+    if not cached:
+        cache_put(r.cache, key, msg, now_ms)
+    _question_done(r, lk, 2, "no data", now_ms, False)

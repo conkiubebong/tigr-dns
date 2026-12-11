@@ -1,0 +1,404 @@
+"""Resolver configuration: resolv.conf, hosts file, search list (ndots) rules.
+
+Pure parsers over text the caller read from disk (or built by hand): nothing
+here opens a file. `dns.system` reads the real files and, on Windows, the
+adapter settings.
+
+Behavior follows the Go standard library resolver (net/dnsconfig_unix.go,
+net/hosts.go, net/dnsclient_unix.go `nameList`), checked against Go itself in
+the golden tests:
+
+* `nameserver` lines add at most three servers (the libc limit) and only IP
+  addresses; a missing server list falls back to 127.0.0.1 and ::1.
+* `search` and `domain` replace each other, last one wins; no list means the
+  parent domain of the host name.
+* `options`: `ndots:n` (0..15), `timeout:n` (at least 1 second), `attempts:n`
+  (at least 1), `rotate`, `single-request`, `use-vc`, `edns0`, `trust-ad`.
+"""
+
+from ._ip import parse_ip, parse_ipv4, split_zone, format_ip
+from ._name import ascii_lower
+
+
+class ResolverConfig:
+    """Everything the stub resolver needs; defaults are Go's.
+
+    `servers` entries are `host:port` text (`1.1.1.1:53`, `[2606:4700::1111]:53`).
+    Times are milliseconds. `edns_size` of 0 turns the EDNS0 OPT record off.
+    """
+
+    servers: list[str]
+    search: list[str]
+    ndots: int
+    timeout_ms: int
+    attempts: int
+    rotate: bool
+    single_request: bool
+    use_tcp: bool
+    trust_ad: bool
+    edns_size: int
+    cache_size: int
+    min_ttl_s: int
+    max_ttl_s: int
+    max_cname_depth: int
+    hosts_first: bool
+
+    def __init__(self) -> None:
+        self.servers = []
+        self.search = []
+        self.ndots = 1
+        self.timeout_ms = 5000
+        self.attempts = 2
+        self.rotate = False
+        self.single_request = False
+        self.use_tcp = False
+        self.trust_ad = False
+        self.edns_size = 1232
+        self.cache_size = 512
+        self.min_ttl_s = 0
+        self.max_ttl_s = 86400
+        self.max_cname_depth = 8
+        self.hosts_first = True
+
+
+class HostsTable:
+    """Parsed hosts file: name to addresses and address to names, in file order."""
+
+    by_name: dict[str, list[str]]
+    canonical: dict[str, str]
+    by_addr: dict[str, list[str]]
+
+    def __init__(self) -> None:
+        self.by_name = {}
+        self.canonical = {}
+        self.by_addr = {}
+
+
+def join_host_port(host: str, port: int) -> str:
+    """`host:port`, with brackets around an IPv6 literal."""
+    if ":" in host:
+        return "[" + host + "]:" + str(port)
+    return host + ":" + str(port)
+
+
+def split_host_port(addr: str) -> tuple[str, int]:
+    """Inverse of `join_host_port`; port is 53 when the text has none, host "" if malformed."""
+    if addr.startswith("["):
+        close: int = addr.find("]")
+        if close < 0:
+            return ("", 0)
+        host: str = addr[1:close]
+        rest: str = addr[close + 1:]
+        if rest == "":
+            return (host, 53)
+        if not rest.startswith(":"):
+            return ("", 0)
+        return (host, _port_number(rest[1:]))
+    colon: int = addr.rfind(":")
+    if colon < 0:
+        return (addr, 53)
+    if addr.find(":") != colon:
+        # bare IPv6 literal without brackets
+        return (addr, 53)
+    return (addr[0:colon], _port_number(addr[colon + 1:]))
+
+
+def _port_number(text: str) -> int:
+    if len(text) == 0 or len(text) > 5:
+        return 0
+    v: int = 0
+    for ch in text:
+        d: int = ord(ch) - 48
+        if d < 0 or d > 9:
+            return 0
+        v = v * 10 + d
+    if v > 65535:
+        return 0
+    return v
+
+
+def default_servers() -> list[str]:
+    """Go's fallback when no nameserver is configured."""
+    return ["127.0.0.1:53", "[::1]:53"]
+
+
+def ensure_rooted(s: str) -> str:
+    if len(s) > 0 and s.endswith("."):
+        return s
+    return s + "."
+
+
+def _fields(line: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    for ch in line:
+        if ch == " " or ch == "\t" or ch == "\r" or ch == "\n":
+            if len(cur) > 0:
+                out.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if len(cur) > 0:
+        out.append("".join(cur))
+    return out
+
+
+def _dtoi(s: str) -> int:
+    """Leading decimal digits of `s` (0 when none), capped at 0xFFFFFF like Go."""
+    n: int = 0
+    for ch in s:
+        d: int = ord(ch) - 48
+        if d < 0 or d > 9:
+            break
+        n = n * 10 + d
+        if n >= 16777215:
+            return 16777215
+    return n
+
+
+def default_search(hostname: str) -> list[str]:
+    """The parent domain of a dotted host name, as the search list when none is configured."""
+    dot: int = hostname.find(".")
+    if dot >= 0 and dot < len(hostname) - 1:
+        return [ensure_rooted(hostname[dot + 1:])]
+    return []
+
+
+def parse_resolv_conf(text: str, hostname: str = "") -> ResolverConfig:
+    """Parse resolv.conf text. `hostname` supplies the default search domain."""
+    conf: ResolverConfig = ResolverConfig()
+    for raw in text.split("\n"):
+        line: str = raw
+        if len(line) > 0 and (line[0] == ";" or line[0] == "#"):
+            continue
+        f: list[str] = _fields(line)
+        if len(f) < 1:
+            continue
+        key: str = f[0]
+        if key == "nameserver":
+            if len(f) > 1 and len(conf.servers) < 3:
+                host: str = split_zone(f[1])[0]
+                if len(parse_ip(host)) > 0:
+                    conf.servers.append(join_host_port(f[1], 53))
+        elif key == "domain":
+            if len(f) > 1:
+                conf.search = [ensure_rooted(f[1])]
+        elif key == "search":
+            conf.search = []
+            i: int = 1
+            while i < len(f):
+                name: str = ensure_rooted(f[i])
+                if name != ".":
+                    conf.search.append(name)
+                i += 1
+        elif key == "options":
+            j: int = 1
+            while j < len(f):
+                s: str = f[j]
+                if s.startswith("ndots:"):
+                    n: int = _dtoi(s[6:])
+                    if n > 15:
+                        n = 15
+                    conf.ndots = n
+                elif s.startswith("timeout:"):
+                    t: int = _dtoi(s[8:])
+                    if t < 1:
+                        t = 1
+                    conf.timeout_ms = t * 1000
+                elif s.startswith("attempts:"):
+                    a: int = _dtoi(s[9:])
+                    if a < 1:
+                        a = 1
+                    conf.attempts = a
+                elif s == "rotate":
+                    conf.rotate = True
+                elif s == "single-request" or s == "single-request-reopen":
+                    conf.single_request = True
+                elif s == "use-vc" or s == "usevc" or s == "tcp":
+                    conf.use_tcp = True
+                elif s == "trust-ad":
+                    conf.trust_ad = True
+                j += 1
+    if len(conf.servers) == 0:
+        conf.servers = default_servers()
+    if len(conf.search) == 0:
+        conf.search = default_search(hostname)
+    return conf
+
+
+def is_domain_name(s: str) -> bool:
+    """Go's `isDomainName`: letters, digits, `-` and `_`, labels of 1 to 63 bytes, not all digits.
+
+    This is the check a resolver applies before sending anything, so that
+    `1.2.3.4`, empty labels and names with spaces fail locally.
+    """
+    if s == ".":
+        return True
+    n: int = len(s)
+    if n == 0 or n > 254 or (n == 254 and not s.endswith(".")):
+        return False
+    last: str = "."
+    non_numeric: bool = False
+    partlen: int = 0
+    for c in s:
+        code: int = ord(c)
+        if (code >= 97 and code <= 122) or (code >= 65 and code <= 90) or c == "_":
+            non_numeric = True
+            partlen += 1
+        elif code >= 48 and code <= 57:
+            partlen += 1
+        elif c == "-":
+            if last == ".":
+                return False
+            partlen += 1
+            non_numeric = True
+        elif c == ".":
+            if last == "." or last == "-":
+                return False
+            if partlen > 63 or partlen == 0:
+                return False
+            partlen = 0
+        else:
+            return False
+        last = c
+    if last == "-" or partlen > 63:
+        return False
+    return non_numeric
+
+
+def _avoid_dns(name: str) -> bool:
+    """`.onion` names never go to DNS (RFC 7686); neither does the empty name."""
+    if name == "":
+        return True
+    n: str = name
+    if n.endswith("."):
+        n = n[0:len(n) - 1]
+    return ascii_lower(n).endswith(".onion")
+
+
+def name_list(conf: ResolverConfig, name: str) -> list[str]:
+    """The absolute names to try, in order (Go `nameList`).
+
+    A rooted name (trailing dot) is the only candidate. Otherwise the name is
+    tried as-is first when it has at least `ndots` dots, then with each search
+    suffix, and as-is last when it has fewer dots.
+    """
+    out: list[str] = []
+    rooted: bool = name.endswith(".")
+    n: int = len(name)
+    if n > 254 or (n == 254 and not rooted):
+        return out
+    if rooted:
+        if _avoid_dns(name):
+            return out
+        out.append(name)
+        return out
+    dots: int = 0
+    for ch in name:
+        if ch == ".":
+            dots += 1
+    has_ndots: bool = dots >= conf.ndots
+    full: str = name + "."
+    if has_ndots and not _avoid_dns(full):
+        out.append(full)
+    for suffix in conf.search:
+        fqdn: str = full + suffix
+        if not _avoid_dns(fqdn) and len(fqdn) <= 254:
+            out.append(fqdn)
+    if not has_ndots and not _avoid_dns(full):
+        out.append(full)
+    return out
+
+
+# ------------------------------------------------------------------ hosts
+
+
+def _literal_ip(s: str) -> str:
+    """Canonical text of an address with an optional zone, or "" (Go `parseLiteralIP`)."""
+    parts: tuple[str, str] = split_zone(s)
+    addr: list[int] = parse_ip(parts[0])
+    if len(addr) == 0:
+        return ""
+    text: str = format_ip(addr)
+    if len(addr) == 16:
+        mapped: bool = True
+        k: int = 0
+        while k < 10:
+            if addr[k] != 0:
+                mapped = False
+            k += 1
+        if addr[10] != 255 or addr[11] != 255:
+            mapped = False
+        if mapped:
+            text = format_ip(addr[12:16])
+    if parts[1] != "":
+        return text + "%" + parts[1]
+    return text
+
+
+def _abs_host(s: str) -> str:
+    """Names without a dot stay as they are; others get the trailing dot (Go `absDomainName`)."""
+    if "." in s and not s.endswith("."):
+        return s + "."
+    return s
+
+
+def parse_hosts(text: str) -> HostsTable:
+    """Parse hosts-file text (`ADDRESS NAME [ALIAS...]`, `#` comments)."""
+    t: HostsTable = HostsTable()
+    for raw in text.split("\n"):
+        line: str = raw
+        hash_at: int = line.find("#")
+        if hash_at >= 0:
+            line = line[0:hash_at]
+        f: list[str] = _fields(line)
+        if len(f) < 2:
+            continue
+        addr: str = _literal_ip(f[0])
+        if addr == "":
+            continue
+        canonical: str = ""
+        i: int = 1
+        while i < len(f):
+            name: str = _abs_host(f[i])
+            key: str = _abs_host(ascii_lower(f[i]))
+            if i == 1:
+                canonical = key
+            if addr not in t.by_addr:
+                t.by_addr[addr] = []
+            t.by_addr[addr].append(name)
+            if key in t.by_name:
+                t.by_name[key].append(addr)
+            else:
+                t.by_name[key] = [addr]
+                t.canonical[key] = canonical
+            i += 1
+    return t
+
+
+def hosts_lookup_addrs(t: HostsTable, name: str) -> list[str]:
+    """Addresses for `name` in file order (case-insensitive); empty when unknown."""
+    key: str = _abs_host(ascii_lower(name))
+    out: list[str] = []
+    if key in t.by_name:
+        for a in t.by_name[key]:
+            out.append(a)
+    return out
+
+
+def hosts_canonical_name(t: HostsTable, name: str) -> str:
+    """The first name on the line that defined `name`; empty when unknown."""
+    key: str = _abs_host(ascii_lower(name))
+    if key in t.canonical:
+        return t.canonical[key]
+    return ""
+
+
+def hosts_lookup_names(t: HostsTable, addr: str) -> list[str]:
+    """Names for an address text, in file order; empty when unknown or `addr` is not an address."""
+    key: str = _literal_ip(addr)
+    out: list[str] = []
+    if key != "" and key in t.by_addr:
+        for n in t.by_addr[key]:
+            out.append(n)
+    return out
