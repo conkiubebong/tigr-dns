@@ -1,0 +1,157 @@
+"""A tiny DNS server (UDP and TCP, loopback only) used by the adapter test.
+
+    loopback_server.exe 15399
+
+Built from the tigr-dns codec and tigr-net. It answers a few fixed names, truncates
+big UDP answers, stays silent for `slow.test`, and exits when asked for `quit.test`.
+It binds 127.0.0.1 only.
+"""
+
+import sys
+
+import tigr_net
+from tigr_net import PacketConn, Listener, Conn, Poller, READABLE
+from dns import (
+    Message, Question, Record, ParseResult, parse_message, pack_message, a_record, cname_record, aaaa_record,
+    soa_record, name_equal, canonical_name,
+)
+
+
+def zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+def to_ints(buf: list[u8], n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(int(buf[i]))
+        i += 1
+    return out
+
+
+def to_u8(data: list[int]) -> list[u8]:
+    out: list[u8] = []
+    for b in data:
+        out.append(u8(b))
+    return out
+
+
+def build_answer(req: Message) -> Message:
+    m: Message = Message()
+    m.id = req.id
+    m.response = True
+    m.recursion_desired = req.recursion_desired
+    m.recursion_available = True
+    m.questions.append(Question(req.questions[0].name, req.questions[0].qtype, req.questions[0].qclass))
+    name: str = canonical_name(req.questions[0].name)
+    qtype: int = req.questions[0].qtype
+    if name == "a.test.":
+        if qtype == 1:
+            m.answers.append(a_record("a.test.", 60, "192.0.2.1"))
+        elif qtype == 28:
+            m.authority.append(soa_record("test.", 60, "ns.test.", "h.test.", 1, 2, 3, 4, 20))
+    elif name == "cname.test.":
+        m.answers.append(cname_record("cname.test.", 60, "a.test."))
+        if qtype == 1:
+            m.answers.append(a_record("a.test.", 60, "192.0.2.1"))
+    elif name == "half.test.":
+        m.answers.append(cname_record("half.test.", 60, "a.test."))
+    elif name == "big.test.":
+        i: int = 0
+        while i < 12:
+            r: Record = Record("big.test.", 16, 1, 60)
+            r.strings.append(chr(97 + i) * 250)
+            m.answers.append(r)
+            i += 1
+    else:
+        m.rcode = 3
+        m.authority.append(soa_record("test.", 60, "ns.test.", "h.test.", 1, 2, 3, 4, 20))
+    if req.edns.present:
+        m.edns.present = True
+        m.edns.udp_size = 1232
+    return m
+
+
+def limit_for(req: Message) -> int:
+    if req.edns.present and req.edns.udp_size > 512:
+        return req.edns.udp_size
+    return 512
+
+
+def main() -> int:
+    port: str = "15399"
+    if len(sys.argv) > 1:
+        port = sys.argv[1]
+    pc: PacketConn = tigr_net.listen_packet("127.0.0.1:" + port)
+    ln: Listener = tigr_net.listen("127.0.0.1:" + port, 8)
+    if pc.err < 0 or ln.err < 0:
+        print("cannot bind")
+        return 2
+    poller: Poller = Poller()
+    poller.add(pc.fd, 1, READABLE)
+    poller.add(ln.fd, 2, READABLE)
+    buf: list[u8] = zeros(4096)
+    print("ready")
+    done: bool = False
+    while not done:
+        n: int = poller.wait(500)
+        i: int = 0
+        while i < n:
+            tok: int = poller.token(i)
+            i += 1
+            if tok == 1:
+                got: int = pc.try_recv_from(buf, 0, 4096)
+                if got < 0:
+                    continue
+                res: ParseResult = parse_message(to_ints(buf, got))
+                if res.error != "" or len(res.message.questions) != 1:
+                    continue
+                qn: str = canonical_name(res.message.questions[0].name)
+                if qn == "quit.test.":
+                    done = True
+                    continue
+                if qn == "slow.test.":
+                    continue
+                reply: Message = build_answer(res.message)
+                wire: tuple[str, list[int]] = pack_message(reply)
+                if len(wire[1]) > limit_for(res.message):
+                    reply.answers = []
+                    reply.truncated = True
+                    wire = pack_message(reply)
+                out: list[u8] = to_u8(wire[1])
+                pc.send_to(out, 0, len(out), pc.from_addr)
+            else:
+                c: Conn = ln.try_accept()
+                if c.err < 0:
+                    continue
+                c.set_deadline(2000)
+                head: list[u8] = zeros(2)
+                if c.read_full(head, 0, 2) < 0:
+                    c.close()
+                    continue
+                size: int = int(head[0]) * 256 + int(head[1])
+                body: list[u8] = zeros(size)
+                if c.read_full(body, 0, size) < 0:
+                    c.close()
+                    continue
+                res2: ParseResult = parse_message(to_ints(body, size))
+                if res2.error == "" and len(res2.message.questions) == 1:
+                    wire2: tuple[str, list[int]] = pack_message(build_answer(res2.message))
+                    framed: list[int] = [len(wire2[1]) >> 8, len(wire2[1]) & 255]
+                    for b in wire2[1]:
+                        framed.append(b)
+                    out2: list[u8] = to_u8(framed)
+                    c.write(out2, 0, len(out2))
+                c.close()
+    pc.close()
+    ln.close()
+    return 0
+
+
+sys.exit(main())

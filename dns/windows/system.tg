@@ -1,0 +1,129 @@
+"""System resolver configuration on Windows (native builds only: it calls iphlpapi and advapi32).
+
+    from dns.windows.system import system_resolver
+    r = system_resolver(seed)
+
+Sources:
+
+* DNS servers, host name and primary DNS suffix: `GetNetworkParams` (iphlpapi).
+  Windows returns the IPv4 servers of every adapter in resolution order.
+* Search list: the machine-wide `SearchList` registry value
+  (`HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters`, comma separated),
+  else the primary DNS suffix.
+* Hosts file: `%SystemRoot%\\System32\\drivers\\etc\\hosts`.
+
+Go's own resolver does not read these on Windows (it asks the system with
+GetAddrInfoW), so there is no Go behavior to match here: the settings feed
+the same stub resolver as on Linux.
+"""
+
+import fs
+import mem
+
+from ..config import ResolverConfig, HostsTable, parse_hosts, join_host_port, ensure_rooted, default_servers
+from ..resolver import Resolver
+
+
+@extern("C", dll="iphlpapi.dll")
+def GetNetworkParams(info: list[u8], size: list[u32]) -> u32:   # both accept a raw address (`int`) too
+    pass
+
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32:
+    pass
+
+
+@extern("C", dll="advapi32.dll")
+def RegGetValueW(hkey: int, subkey: list[u16], value: list[u16], flags: u32, kind: int, data: list[u16], size: list[u32]) -> i32:
+    pass
+
+
+def _getenv(name: str) -> str:
+    name_w: list[u16] = name.encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(1024)
+    n: u32 = GetEnvironmentVariableW(name_w, buf, u32(len(buf)))
+    if int(n) == 0 or int(n) >= len(buf):
+        return ""
+    return buf.decode_utf16(int(n))
+
+
+def _c_string(addr: int, limit: int) -> str:
+    """The NUL-terminated ASCII string at `addr`, at most `limit` bytes."""
+    chars: list[str] = []
+    i: int = 0
+    while i < limit:
+        b: int = mem.read_u8(addr + i)
+        if b == 0:
+            break
+        chars.append(chr(b))
+        i += 1
+    return "".join(chars)
+
+
+def _registry_search_list() -> str:
+    sub: list[u16] = "SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters".encode_utf16z()
+    val: list[u16] = "SearchList".encode_utf16z()
+    buf: list[u16] = []
+    buf.resize(2048)
+    size: list[u32] = [u32(4096)]
+    # HKEY_LOCAL_MACHINE = 0x80000002, RRF_RT_REG_SZ = 2
+    rc: i32 = RegGetValueW(-2147483646, sub, val, u32(2), 0, buf, size)
+    if int(rc) != 0:
+        return ""
+    return buf.decode_utf16()
+
+
+def windows_hosts_path() -> str:
+    root: str = _getenv("SystemRoot")
+    if root == "":
+        root = "C:\\Windows"
+    return root + "\\System32\\drivers\\etc\\hosts"
+
+
+def system_config() -> ResolverConfig:
+    """Resolver settings from the running Windows system (defaults when nothing is configured)."""
+    conf: ResolverConfig = ResolverConfig()
+    # the FIXED_INFO block and its linked list live in memory the API fills, so use raw blocks
+    base: int = mem.alloc(8192)
+    size_at: int = mem.alloc(8)
+    mem.write_u32(size_at, 8192)
+    rc: u32 = GetNetworkParams(base, size_at)
+    domain: str = ""
+    if int(rc) == 0:
+        domain = _c_string(base + 132, 132)
+        node: int = base + 272
+        guard: int = 0
+        while node != 0 and guard < 16:
+            ip: str = _c_string(node + 8, 16)
+            if ip != "" and ip != "0.0.0.0" and len(conf.servers) < 3:
+                conf.servers.append(join_host_port(ip, 53))
+            node = mem.read_u64(node)
+            guard += 1
+    mem.free(size_at)
+    mem.free(base)
+    if len(conf.servers) == 0:
+        conf.servers = default_servers()
+    listed: str = _registry_search_list()
+    if listed != "":
+        for part in listed.split(","):
+            name: str = part.strip()
+            if name != "" and name != ".":
+                conf.search.append(ensure_rooted(name))
+    elif domain != "":
+        conf.search.append(ensure_rooted(domain))
+    return conf
+
+
+def system_hosts() -> HostsTable:
+    """The Windows hosts file, or an empty table when it cannot be read."""
+    path: str = windows_hosts_path()
+    if not fs.exists(path):
+        return parse_hosts("")
+    return parse_hosts(fs.read_text(path))
+
+
+def system_resolver(seed: int) -> Resolver:
+    """A `Resolver` configured from the running system. `seed` feeds the id generator."""
+    return Resolver(system_config(), system_hosts(), seed)

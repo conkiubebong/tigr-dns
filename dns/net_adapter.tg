@@ -1,0 +1,167 @@
+"""Blocking UDP and TCP driver for the resolver state machine, over tigr-net.
+
+    from dns.windows.system import system_resolver     # or dns.linux.system
+    from dns.net_adapter import resolve_host, run_lookup
+
+    r = system_resolver(seed)
+    result = resolve_host(r, "example.com")
+    if result.status == 0:
+        print(result.addresses)
+
+Needs a native build (sockets are FFI). The program chooses the tigr-net system
+layer as described in tigr-net's README; this module imports only `tigr_net`.
+
+Each query uses a fresh connected UDP socket, so the kernel drops datagrams from
+any other address and the OS picks a new source port per query (RFC 5452). The
+state machine additionally checks the id, the question and the source.
+"""
+
+import tigr_net
+
+from .resolver import (
+    Resolver, Lookup, Action, LookupResult, lookup, lookup_host, lookup_addr, next_action, on_datagram,
+    on_stream_message, on_timeout, on_io_error, ACT_SEND, ACT_DONE, ACT_WAIT,
+)
+from .stream import tcp_frame
+
+_RECV_SIZE: int = 4096
+
+
+def _to_u8(data: list[int]) -> list[u8]:
+    out: list[u8] = []
+    for b in data:
+        out.append(u8(b))
+    return out
+
+
+def _from_u8(buf: list[u8], n: int) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i < n:
+        out.append(int(buf[i]))
+        i += 1
+    return out
+
+
+def _zeros(n: int) -> list[u8]:
+    out: list[u8] = []
+    i: int = 0
+    while i < n:
+        out.append(u8(0))
+        i += 1
+    return out
+
+
+def _udp_exchange(r: Resolver, lk: Lookup, act: Action) -> None:
+    now: int = tigr_net.now_ms()
+    wait_ms: int = act.deadline_ms - now
+    if wait_ms <= 0:
+        on_timeout(r, lk, now)
+        return
+    pc: tigr_net.PacketConn = tigr_net.dial_udp(act.server)
+    if pc.err < 0:
+        on_io_error(r, lk, now)
+        return
+    out: list[u8] = _to_u8(act.data)
+    if pc.write(out, 0, len(out)) < 0:
+        pc.close()
+        on_io_error(r, lk, tigr_net.now_ms())
+        return
+    buf: list[u8] = _zeros(_RECV_SIZE)
+    while not lk.done:
+        left: int = act.deadline_ms - tigr_net.now_ms()
+        if left <= 0:
+            on_timeout(r, lk, tigr_net.now_ms())
+            break
+        pc.set_read_deadline(left)
+        n: int = pc.read(buf, 0, _RECV_SIZE)
+        if n < 0:
+            if tigr_net.is_timeout(n):
+                on_timeout(r, lk, tigr_net.now_ms())
+            else:
+                on_io_error(r, lk, tigr_net.now_ms())
+            break
+        got: list[int] = _from_u8(buf, n)
+        if on_datagram(r, lk, got, act.server, tigr_net.now_ms()):
+            break
+    pc.close()
+
+
+def _tcp_exchange(r: Resolver, lk: Lookup, act: Action) -> None:
+    now: int = tigr_net.now_ms()
+    left: int = act.deadline_ms - now
+    if left <= 0:
+        on_timeout(r, lk, now)
+        return
+    c: tigr_net.Conn = tigr_net.dial(act.server, left)
+    if c.err < 0:
+        if tigr_net.is_timeout(c.err):
+            on_timeout(r, lk, tigr_net.now_ms())
+        else:
+            on_io_error(r, lk, tigr_net.now_ms())
+        return
+    c.set_deadline(max(1, act.deadline_ms - tigr_net.now_ms()))
+    out: list[u8] = _to_u8(act.data)
+    if c.write(out, 0, len(out)) < 0:
+        c.close()
+        on_io_error(r, lk, tigr_net.now_ms())
+        return
+    head: list[u8] = _zeros(2)
+    rc: int = c.read_full(head, 0, 2)
+    if rc < 0:
+        c.close()
+        if tigr_net.is_timeout(rc):
+            on_timeout(r, lk, tigr_net.now_ms())
+        else:
+            on_io_error(r, lk, tigr_net.now_ms())
+        return
+    size: int = int(head[0]) * 256 + int(head[1])
+    body: list[u8] = _zeros(size)
+    if size > 0:
+        rc = c.read_full(body, 0, size)
+        if rc < 0:
+            c.close()
+            if tigr_net.is_timeout(rc):
+                on_timeout(r, lk, tigr_net.now_ms())
+            else:
+                on_io_error(r, lk, tigr_net.now_ms())
+            return
+    c.close()
+    on_stream_message(r, lk, _from_u8(body, size), tigr_net.now_ms())
+
+
+def run_lookup(r: Resolver, lk: Lookup) -> LookupResult:
+    """Drive `lk` to completion with real sockets; returns `lk.result`."""
+    guard: int = 0
+    while not lk.done and guard < 10000:
+        guard += 1
+        act: Action = next_action(r, lk, tigr_net.now_ms())
+        if act.kind == ACT_DONE:
+            break
+        if act.kind == ACT_SEND:
+            if act.tcp:
+                _tcp_exchange(r, lk, act)
+            else:
+                _udp_exchange(r, lk, act)
+        elif act.kind == ACT_WAIT:
+            # nothing in flight to wait on in this blocking driver: treat it as the deadline
+            on_timeout(r, lk, act.deadline_ms)
+    return lk.result
+
+
+def resolve_host(r: Resolver, name: str) -> LookupResult:
+    """Addresses of a host name (hosts file, cache, then A and AAAA queries)."""
+    lk: Lookup = lookup_host(r, name, tigr_net.now_ms())
+    return run_lookup(r, lk)
+
+
+def resolve_type(r: Resolver, name: str, qtype: int) -> LookupResult:
+    """Records of one type for a name (search list and cache apply)."""
+    lk: Lookup = lookup(r, name, qtype, tigr_net.now_ms())
+    return run_lookup(r, lk)
+
+
+def resolve_addr(r: Resolver, ip_text: str) -> LookupResult:
+    """Names for an IP address (PTR)."""
+    lk: Lookup = lookup_addr(r, ip_text, tigr_net.now_ms())
+    return run_lookup(r, lk)

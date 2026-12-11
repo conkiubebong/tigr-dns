@@ -1,0 +1,16 @@
+"""Prints what the Windows system module sees (native build only).
+
+    daomai build --path . tests/probe_system_windows.tg -o probe.exe
+"""
+
+from dns.windows.system import system_config, system_hosts, windows_hosts_path
+from dns import hosts_lookup_addrs
+
+conf = system_config()
+print("servers:", len(conf.servers))
+print("search:", len(conf.search))
+print("hosts file:", windows_hosts_path())
+h = system_hosts()
+print("localhost:", hosts_lookup_addrs(h, "localhost"))
+ok = len(conf.servers) >= 1
+print("ok" if ok else "no servers")

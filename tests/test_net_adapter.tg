@@ -1,0 +1,80 @@
+"""End-to-end test of the UDP/TCP adapter against tests/loopback_server.tg (127.0.0.1 only).
+
+Started by tests/run_tests.ps1, which builds both programs natively and starts the
+server first. Arguments: the server port.
+"""
+
+import sys
+
+import tigr_net
+from dns import (
+    Resolver, ResolverConfig, parse_resolv_conf, parse_hosts, LookupResult, STATUS_OK, STATUS_NXDOMAIN, STATUS_TIMEOUT,
+    STATUS_NODATA, is_not_found, record_text,
+)
+from dns.net_adapter import resolve_host, resolve_type, resolve_addr
+from _gold import Counter
+
+
+def make(port: str, edns: int, use_tcp: bool) -> Resolver:
+    text: str = "nameserver 127.0.0.1\n"
+    conf: ResolverConfig = parse_resolv_conf(text, "")
+    conf.servers = ["127.0.0.1:" + port]
+    conf.timeout_ms = 700
+    conf.attempts = 1
+    conf.edns_size = edns
+    conf.use_tcp = use_tcp
+    return Resolver(conf, parse_hosts(""), 5)
+
+
+def main() -> int:
+    c: Counter = Counter()
+    port: str = "15399"
+    if len(sys.argv) > 1:
+        port = sys.argv[1]
+
+    r: Resolver = make(port, 1232, False)
+    res: LookupResult = resolve_host(r, "a.test")
+    c.equal_int(res.status, STATUS_OK, "udp: a.test resolves (" + res.error + ")")
+    c.equal_text(",".join(res.addresses), "192.0.2.1", "udp: address")
+    c.equal_int(res.queries_sent, 2, "udp: A and AAAA queries (AAAA answered with NODATA)")
+
+    res = resolve_host(r, "cname.test")
+    c.equal_text(",".join(res.addresses), "192.0.2.1", "udp: CNAME with target in the reply")
+    c.equal_text(res.canonical, "a.test.", "udp: canonical name")
+
+    res = resolve_host(r, "half.test")
+    c.equal_text(",".join(res.addresses), "192.0.2.1", "udp: CNAME without target is followed with a second query")
+
+    res = resolve_host(r, "nx.test")
+    c.check(is_not_found(res.status), "udp: NXDOMAIN")
+
+    res = resolve_type(r, "big.test", 16)
+    c.equal_int(res.status, STATUS_OK, "tcp fallback: status (" + res.error + ")")
+    c.equal_int(len(res.records), 12, "tcp fallback: 12 TXT records after a truncated UDP reply")
+    c.equal_int(res.queries_sent, 2, "tcp fallback: one UDP and one TCP query")
+
+    r0: Resolver = make(port, 0, False)
+    res = resolve_type(r0, "big.test", 16)
+    c.equal_int(len(res.records), 12, "no EDNS: 512 byte limit also falls back to TCP")
+
+    rt: Resolver = make(port, 1232, True)
+    res = resolve_host(rt, "a.test")
+    c.equal_text(",".join(res.addresses), "192.0.2.1", "tcp only: a.test")
+
+    res = resolve_addr(r, "127.0.0.1")
+    c.check(is_not_found(res.status), "ptr: unknown address is not found")
+
+    res = resolve_host(r, "slow.test")
+    c.equal_int(res.status, STATUS_TIMEOUT, "silence ends in a timeout")
+
+    dead: Resolver = make("15398", 1232, False)
+    started: int = tigr_net.now_ms()
+    res = resolve_host(dead, "a.test")
+    c.check(res.status != STATUS_OK, "no server: lookup fails")
+
+    # ask the server to stop
+    resolve_host(r, "quit.test")
+    return c.report("net adapter")
+
+
+sys.exit(main())

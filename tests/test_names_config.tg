@@ -1,0 +1,194 @@
+"""Name codec edge cases, compression-pointer attacks and configuration parsers.
+
+Run from the repository root:  daomai run --path . tests/test_names_config.tg
+"""
+
+import sys
+
+from dns import (
+    parse_name, labels_to_name, fqdn, canonical_name, name_equal, ascii_lower, is_valid_name, name_is_subdomain,
+    pack_name, unpack_name, ResolverConfig, HostsTable, parse_resolv_conf, parse_hosts, name_list, is_domain_name,
+    hosts_lookup_addrs, hosts_lookup_names, hosts_canonical_name, join_host_port, split_host_port, default_search,
+    parse_message, pack_message, new_query, type_name, type_from_name, rcode_name,
+)
+from _gold import Counter, bytes_to_hex, hex_to_bytes
+
+
+def test_names(c: Counter) -> None:
+    ok: tuple[bool, list[str]] = parse_name("www.Example.com.")
+    c.check(ok[0] and len(ok[1]) == 3, "name: three labels")
+    c.equal_text(labels_to_name(ok[1]), "www.Example.com.", "name: case is preserved")
+    c.equal_text(canonical_name("WWW.Example.COM"), "www.example.com.", "name: canonical form")
+    c.check(name_equal("EXAMPLE.com", "example.COM."), "name: equality ignores case and the trailing dot")
+    c.check(not name_equal("a.example.com", "b.example.com"), "name: inequality")
+    c.equal_text(fqdn("a.b"), "a.b.", "name: fqdn adds the dot")
+    c.equal_text(fqdn("a.b."), "a.b.", "name: fqdn keeps the dot")
+    c.equal_text(fqdn(""), ".", "name: empty is the root")
+    c.check(parse_name(".")[0] and len(parse_name(".")[1]) == 0, "name: root")
+    c.check(not is_valid_name("a..b"), "name: empty label rejected")
+    c.check(not is_valid_name(".a"), "name: leading dot rejected")
+    c.check(is_valid_name("a" * 63 + ".com"), "name: 63 byte label accepted")
+    c.check(not is_valid_name("a" * 64 + ".com"), "name: 64 byte label rejected")
+    c.check(not is_valid_name("\\256.com"), "name: escape above 255 rejected")
+    c.check(not is_valid_name("a\\"), "name: dangling backslash rejected")
+    c.check(not is_valid_name("a\\1.com"), "name: short decimal escape rejected")
+    long_ok: str = ("a" * 63 + ".") * 3 + "b" * 61
+    c.check(is_valid_name(long_ok), "name: 253 character name accepted")
+    c.check(not is_valid_name(long_ok + "bb"), "name: 255 byte wire name rejected")
+    esc: tuple[bool, list[str]] = parse_name("a\\.b.example.com")
+    c.check(esc[0] and len(esc[1]) == 3 and esc[1][0] == "a.b", "name: escaped dot stays inside the label")
+    c.equal_text(labels_to_name(esc[1]), "a\\.b.example.com.", "name: escaped dot is written back escaped")
+    bin: tuple[bool, list[str]] = parse_name("caf\\233.example")
+    c.equal_int(ord(bin[1][0][3]), 233, "name: decimal escape is one byte")
+    c.equal_text(ascii_lower("ABC\\xyz"), "abc\\xyz", "name: ascii lower-casing")
+    c.equal_text(ascii_lower(chr(201)), chr(201), "name: non-ASCII bytes are not folded")
+    c.check(name_is_subdomain("a.b.Example.com", "example.COM."), "subdomain: below")
+    c.check(name_is_subdomain("example.com", "example.com"), "subdomain: itself")
+    c.check(not name_is_subdomain("badexample.com", "example.com"), "subdomain: label boundary")
+    c.check(name_is_subdomain("anything.test", "."), "subdomain: everything is below the root")
+
+
+def test_wire_names(c: Counter) -> None:
+    buf: list[int] = []
+    comp: dict[str, int] = {}
+    c.equal_text(pack_name(buf, "www.example.com", comp, True, True), "", "wire: pack ok")
+    c.equal_text(pack_name(buf, "mail.example.com", comp, True, True), "", "wire: pack second")
+    c.equal_text(bytes_to_hex(buf), "03777777076578616d706c6503636f6d00046d61696cc004", "wire: second name points at the first suffix")
+    r1: tuple[str, str, int] = unpack_name(buf, 0)
+    c.check(r1[0] == "" and r1[1] == "www.example.com." and r1[2] == 17, "wire: unpack first")
+    r2: tuple[str, str, int] = unpack_name(buf, 17)
+    c.check(r2[0] == "" and r2[1] == "mail.example.com." and r2[2] == len(buf), "wire: unpack compressed second, offset after the pointer")
+    # exact-case matching: a different case is written out in full
+    buf2: list[int] = []
+    comp2: dict[str, int] = {}
+    pack_name(buf2, "a.example.com", comp2, True, True)
+    pack_name(buf2, "b.EXAMPLE.com", comp2, True, True)
+    c.equal_text(unpack_name(buf2, 15)[1], "b.EXAMPLE.com.", "wire: a name keeps the case it was written with")
+
+    # attacks
+    c.equal_text(unpack_name([0xC0, 0x00], 0)[0], "compression pointer does not point backwards", "attack: pointer to itself")
+    c.check(unpack_name([3, 97, 97, 97, 0xC0, 0x00], 0)[0] != "", "attack: pointer back to the start loops, stopped by the length limit")
+    c.equal_text(unpack_name([0xC0, 0x05, 0, 0, 0, 0], 0)[0], "compression pointer does not point backwards", "attack: forward pointer")
+    c.equal_text(unpack_name([0xC0], 0)[0], "truncated compression pointer", "attack: half a pointer")
+    c.equal_text(unpack_name([5, 97, 98], 0)[0], "label runs past end of message", "attack: label past end")
+    c.equal_text(unpack_name([0x40, 0], 0)[0], "invalid label type", "attack: label type 01")
+    c.equal_text(unpack_name([0x80, 0], 0)[0], "invalid label type", "attack: label type 10")
+    c.equal_text(unpack_name([3, 97], 0)[0], "label runs past end of message", "attack: truncated label")
+    c.equal_text(unpack_name([], 0)[0], "name runs past end of message", "attack: empty input")
+    # a long backward pointer chain: every hop goes one step back (pointer to pointer)
+    chain: list[int] = [0]
+    k: int = 0
+    while k < 300:
+        off: int = len(chain) - 2
+        if off < 0:
+            off = 0
+        chain.append(0xC0 | (off >> 8))
+        chain.append(off & 255)
+        k += 1
+    res: tuple[str, str, int] = unpack_name(chain, len(chain) - 2)
+    c.check(res[0] != "", "attack: 300-hop pointer chain stops: " + res[0])
+    # name over 255 bytes through repeated pointers: 40 labels of 7 bytes reused via pointers
+    big: list[int] = []
+    j: int = 0
+    while j < 50:
+        big.append(6)
+        for z in [97, 97, 97, 97, 97, 97]:
+            big.append(z)
+        j += 1
+    big.append(0)
+    tail: int = len(big)
+    big.append(0xC0)
+    big.append(0)
+    c.equal_text(unpack_name(big, tail)[0], "name too long", "attack: expanded name over 255 bytes")
+
+
+def test_message_limits(c: Counter) -> None:
+    # a message whose counts promise more records than there are bytes is rejected before any allocation
+    hdr: list[int] = [0, 1, 0x81, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    c.equal_text(parse_message(hdr).error, "record counts exceed message size", "message: absurd counts")
+    c.equal_text(parse_message([1, 2, 3]).error, "message shorter than the 12 byte header", "message: short header")
+    # encoder refuses what cannot be put on the wire
+    q = new_query(1, "a..b", 1)
+    c.check(pack_message(q)[0] != "", "message: invalid owner name refused")
+    q2 = new_query(1, "ok.example", 1)
+    q2.questions[0].qtype = 70000
+    wire: tuple[str, list[int]] = pack_message(q2)
+    c.check(wire[0] == "" and len(wire[1]) > 0, "message: query packs")
+    c.equal_text(type_name(28), "AAAA", "types: AAAA")
+    c.equal_text(type_name(65280), "TYPE65280", "types: unknown")
+    c.equal_int(type_from_name("mx"), 15, "types: from name")
+    c.equal_int(type_from_name("TYPE300"), 300, "types: TYPEn")
+    c.equal_int(type_from_name("bogus"), 0, "types: unknown name")
+    c.equal_text(rcode_name(3), "NXDOMAIN", "rcode name")
+
+
+def test_config(c: Counter) -> None:
+    conf: ResolverConfig = parse_resolv_conf("# comment\n; also\nnameserver 192.0.2.1\nnameserver 2001:db8::53\nnameserver ns.example.com\nnameserver 192.0.2.3\nnameserver 192.0.2.4\nsearch a.example b.example.\ndomain only.example\noptions ndots:3 timeout:7 attempts:4 rotate use-vc single-request trust-ad edns0 bogus\n", "host.dept.example")
+    c.equal_text(",".join(conf.servers), "192.0.2.1:53,[2001:db8::53]:53,192.0.2.3:53", "conf: three servers, names ignored, IPv6 bracketed")
+    c.equal_text(",".join(conf.search), "only.example.", "conf: the later of search and domain wins")
+    c.equal_int(conf.ndots, 3, "conf: ndots")
+    c.equal_int(conf.timeout_ms, 7000, "conf: timeout")
+    c.equal_int(conf.attempts, 4, "conf: attempts")
+    c.check(conf.rotate and conf.use_tcp and conf.single_request and conf.trust_ad, "conf: flags")
+
+    d: ResolverConfig = parse_resolv_conf("", "box.lab.example")
+    c.equal_text(",".join(d.servers), "127.0.0.1:53,[::1]:53", "conf: default servers")
+    c.equal_text(",".join(d.search), "lab.example.", "conf: default search from the host name")
+    c.equal_int(d.ndots, 1, "conf: default ndots")
+    c.equal_int(d.timeout_ms, 5000, "conf: default timeout")
+    c.equal_int(d.attempts, 2, "conf: default attempts")
+    e: ResolverConfig = parse_resolv_conf("search x.example\nsearch\n", "")
+    c.equal_int(len(e.search), 0, "conf: empty search clears the list")
+    f: ResolverConfig = parse_resolv_conf("options ndots:99 timeout:0 attempts:0\nsearch .\n", "")
+    c.check(f.ndots == 15 and f.timeout_ms == 1000 and f.attempts == 1 and len(f.search) == 0, "conf: option clamps, search . is dropped")
+    g: ResolverConfig = parse_resolv_conf("nameserver 10.0.0.1\r\nsearch crlf.example\r\n", "")
+    c.equal_text(g.servers[0] + " " + g.search[0], "10.0.0.1:53 crlf.example.", "conf: CRLF line ends")
+    c.equal_text(join_host_port("::1", 53), "[::1]:53", "host:port join v6")
+    c.equal_text(split_host_port("[::1]:5353")[0] + "/" + str(split_host_port("[::1]:5353")[1]), "::1/5353", "host:port split v6")
+    c.equal_int(split_host_port("1.2.3.4")[1], 53, "host:port default port")
+    c.equal_text(",".join(default_search("nodots")), "", "default search: undotted host name")
+
+
+def test_name_list(c: Counter) -> None:
+    conf: ResolverConfig = parse_resolv_conf("search corp.example. lab.example.\noptions ndots:2\n", "")
+    c.equal_text(",".join(name_list(conf, "www")), "www.corp.example.,www.lab.example.,www.", "name_list: below ndots, as-is last")
+    c.equal_text(",".join(name_list(conf, "a.b.c")), "a.b.c.,a.b.c.corp.example.,a.b.c.lab.example.", "name_list: at ndots, as-is first")
+    c.equal_text(",".join(name_list(conf, "a.b.")), "a.b.", "name_list: rooted name stands alone")
+    c.equal_int(len(name_list(conf, "x.onion")), 2, "name_list: .onion as-is is not asked (suffixes still are)")
+    c.equal_int(len(name_list(conf, "x.onion.")), 0, "name_list: rooted .onion is never asked")
+    c.equal_int(len(name_list(conf, "a" * 260)), 0, "name_list: overlong name")
+    c.check(is_domain_name("a-b_c.example"), "is_domain_name: letters digits dash underscore")
+    c.check(not is_domain_name("-a.example"), "is_domain_name: leading dash")
+    c.check(not is_domain_name("a-.example"), "is_domain_name: trailing dash before dot")
+    c.check(not is_domain_name("1.2.3.4"), "is_domain_name: all digits is an address, not a name")
+    c.check(not is_domain_name("a b"), "is_domain_name: space")
+    c.check(is_domain_name("."), "is_domain_name: root")
+    c.check(not is_domain_name(""), "is_domain_name: empty")
+
+
+def test_hosts(c: Counter) -> None:
+    h: HostsTable = parse_hosts("# top\n127.0.0.1 localhost LocalHost.localdomain # tail\n::1 localhost ip6-localhost\n10.0.0.5 srv.example.com srv\n10.0.0.5 srv.example.com\nbogus x y\n10.1.1.1\n")
+    c.equal_text(",".join(hosts_lookup_addrs(h, "localhost")), "127.0.0.1,::1", "hosts: both families in file order")
+    c.equal_text(",".join(hosts_lookup_addrs(h, "LOCALHOST")), "127.0.0.1,::1", "hosts: case-insensitive")
+    c.equal_int(len(hosts_lookup_addrs(h, "localhost.")), 0, "hosts: dotless names are stored without a dot, so the rooted form misses (as in Go)")
+    c.equal_text(",".join(hosts_lookup_addrs(h, "SRV.Example.com.")), "10.0.0.5,10.0.0.5", "hosts: dotted names match with a trailing dot; repeated lines repeat the address, as in Go")
+    c.equal_text(",".join(hosts_lookup_addrs(h, "srv")), "10.0.0.5", "hosts: alias")
+    c.equal_int(len(hosts_lookup_addrs(h, "x")), 0, "hosts: bogus address line skipped")
+    c.equal_text(hosts_canonical_name(h, "srv"), "srv.example.com.", "hosts: canonical name is the first on its line")
+    c.equal_text(",".join(hosts_lookup_names(h, "127.0.0.1")), "localhost,LocalHost.localdomain.", "hosts: reverse keeps the file's case")
+    c.equal_text(",".join(hosts_lookup_names(h, "0:0:0:0:0:0:0:1")), "localhost,ip6-localhost", "hosts: reverse of an unabbreviated IPv6")
+    c.equal_int(len(hosts_lookup_names(h, "not an ip")), 0, "hosts: reverse of text that is no address")
+
+
+def main() -> int:
+    c: Counter = Counter()
+    test_names(c)
+    test_wire_names(c)
+    test_message_limits(c)
+    test_config(c)
+    test_name_list(c)
+    test_hosts(c)
+    return c.report("names and config")
+
+
+sys.exit(main())

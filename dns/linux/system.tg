@@ -1,0 +1,67 @@
+"""System resolver configuration on Linux and other POSIX systems.
+
+    from dns.linux.system import system_resolver
+    r = system_resolver(seed)
+
+Reads `/etc/resolv.conf`, `/etc/hosts`, the host name (for the default search
+domain) and the `hosts:` line of `/etc/nsswitch.conf` (only to learn whether DNS
+comes before the hosts file). A missing file gives the same defaults as Go:
+127.0.0.1 and ::1 as servers, the hosts file consulted first.
+
+No operating system call is involved beyond reading files, so this module also
+works under `daomai run`.
+"""
+
+import fs
+
+from ..config import ResolverConfig, HostsTable, parse_resolv_conf, parse_hosts
+from ..resolver import Resolver
+
+
+def _read(path: str) -> str:
+    if fs.exists(path):
+        return fs.read_text(path)
+    return ""
+
+
+def hostname() -> str:
+    """The machine's host name from the kernel or /etc/hostname (empty if unknown)."""
+    name: str = _read("/proc/sys/kernel/hostname").strip()
+    if name == "":
+        name = _read("/etc/hostname").strip()
+    return name
+
+
+def parse_nsswitch_hosts_first(text: str) -> bool:
+    """False when the `hosts:` line of nsswitch.conf lists `dns` before `files`, else true."""
+    for raw in text.split("\n"):
+        line: str = raw
+        hash_at: int = line.find("#")
+        if hash_at >= 0:
+            line = line[0:hash_at]
+        line = line.strip()
+        if not line.startswith("hosts:"):
+            continue
+        for word in line[6:].split(" "):
+            if word == "files":
+                return True
+            if word == "dns":
+                return False
+    return True
+
+
+def system_config() -> ResolverConfig:
+    """Resolver settings from /etc/resolv.conf and /etc/nsswitch.conf."""
+    conf: ResolverConfig = parse_resolv_conf(_read("/etc/resolv.conf"), hostname())
+    conf.hosts_first = parse_nsswitch_hosts_first(_read("/etc/nsswitch.conf"))
+    return conf
+
+
+def system_hosts() -> HostsTable:
+    """The parsed /etc/hosts (empty when missing)."""
+    return parse_hosts(_read("/etc/hosts"))
+
+
+def system_resolver(seed: int) -> Resolver:
+    """A `Resolver` configured from the running system. `seed` feeds the id generator."""
+    return Resolver(system_config(), system_hosts(), seed)
