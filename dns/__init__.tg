@@ -3,7 +3,7 @@
     from dns import new_query, pack_message, parse_message
     from dns import ResolverConfig, Resolver, lookup_host, next_action
 
-See README.md for the driver loop and the test commands.
+User documentation, including the driver loop, is in dns/docs/.
 """
 
 from .message import *

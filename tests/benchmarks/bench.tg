@@ -1,8 +1,11 @@
 """Throughput of the codec: decode and encode of realistic responses (native build).
 
-    daomai build --path . tests/bench.tg -o bench.exe  &&  bench.exe
+    daomai build --path . --path tests tests/benchmarks/bench.tg -o bench.exe  &&  bench.exe
+
+Run it from the repository root.
 """
 
+import fs
 import time
 
 from dns import parse_message, pack_message, ParseResult, Message, Packed
@@ -10,7 +13,10 @@ from _gold import hex_to_bytes, load_cases, GoldCase, script_dir
 
 
 def main() -> int:
-    cases: list[GoldCase] = load_cases(script_dir() + "/golden/go_corpus.txt")
+    corpus: str = script_dir() + "/../golden/go_corpus.txt"
+    if not fs.exists(corpus):
+        corpus = "tests/golden/go_corpus.txt"
+    cases: list[GoldCase] = load_cases(corpus)
     wires: list[list[int]] = []
     total_bytes: int = 0
     for case in cases:

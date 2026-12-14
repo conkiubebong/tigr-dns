@@ -15,7 +15,7 @@ Distribution `tigr-dns` exposes `import dns`.
 
 ## Source ownership
 
-`dns/` library; `tests/` suites, golden data and generators (`tests/golden/`).
+`dns/` library, licenses, this map and user documentation (`dns/docs/`); `tests/` suites, golden data and generators (`tests/golden/`), benchmark (`tests/benchmarks/`).
 
 ## Dependencies
 
