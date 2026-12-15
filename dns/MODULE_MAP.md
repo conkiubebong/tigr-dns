@@ -2,7 +2,7 @@
 
 ## Capabilities
 
-Distribution `tigr-dns` exposes `import dns`.
+Distribution `tigr_dns` exposes `import dns`.
 
 | Capability | Public API | Verified targets |
 | --- | --- | --- |
@@ -19,4 +19,4 @@ Distribution `tigr-dns` exposes `import dns`.
 
 ## Dependencies
 
-- `tigr-net` (v0.1.1): `dns/net_adapter.tg` imports `tigr_net` (sockets, clock). No other file imports it.
+- `tigr_net` (v0.1.1): `dns/net_adapter.tg` imports `tigr_net` (sockets, clock). No other file imports it.

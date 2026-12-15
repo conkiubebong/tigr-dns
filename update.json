@@ -1,5 +1,5 @@
 {
-  "name": "tigr-dns",
+  "name": "tigr_dns",
   "description": "DNS for Tigr: sans-IO message codec, stub resolver state machine, hosts and resolv.conf, system config.",
   "latest": "v0.1.0",
   "versions": {

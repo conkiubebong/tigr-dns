@@ -1,16 +1,16 @@
-# tigr-dns
+# tigr_dns
 
 DNS for Tigr: a message codec and a stub resolver that never touch a socket, `resolv.conf` and
 hosts parsing, system configuration readers for Windows and Linux, and a blocking UDP/TCP adapter
-over `tigr-net`. Tested on Windows x64 and Linux x64.
+over `tigr_net`. Tested on Windows x64 and Linux x64.
 
 ## Install
 
 ```sh
-daomai install tigr-dns
+daomai install tigr_dns
 ```
 
-The import name is `dns`. The one dependency is `tigr-net`, used only by `dns.net_adapter`.
+The import name is `dns`. The one dependency is `tigr_net`, used only by `dns.net_adapter`.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ print(result.message.questions[0].name)                   # example.com.
 
 | Import | Gives | Page |
 | --- | --- | --- |
-| `dns` | everything below that does not depend on an operating system or `tigr-net` | [Index](dns/docs/README.md) |
+| `dns` | everything below that does not depend on an operating system or `tigr_net` | [Index](dns/docs/README.md) |
 | `dns.message` | messages, records, encode and decode | [Messages and records](dns/docs/messages.md) |
 | `dns.resolver`, `dns.cache`, `dns.stream`, `dns.order` | resolver state machine, TTL cache, TCP framing, SRV/MX ordering | [Resolver](dns/docs/resolver.md) |
 | `dns.config` | `resolv.conf`, hosts file, search list | [Configuration](dns/docs/configuration.md) |

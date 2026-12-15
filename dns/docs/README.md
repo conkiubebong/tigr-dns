@@ -1,4 +1,4 @@
-# tigr-dns documentation
+# tigr_dns documentation
 
 ## Use
 

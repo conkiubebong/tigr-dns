@@ -7,7 +7,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 -Daomai 
 ```
 
 It runs six pure suites with `daomai run` (add `-Native` for native builds) and the adapter test,
-which builds a loopback DNS server and client, installs `tigr-net` into a temporary folder and
+which builds a loopback DNS server and client against the `tigr_net` checkout beside this repository (or `-NetPath`) and
 talks only to `127.0.0.1`.
 
 | Suite | Checks |

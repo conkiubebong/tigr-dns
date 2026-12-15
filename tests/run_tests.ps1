@@ -1,15 +1,16 @@
-# Runs every tigr-dns test from a clean checkout.
+# Runs every tigr_dns test from a clean checkout.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-Native]
 #
 # The pure tests run with `daomai run` (and again as native builds with -Native). The adapter test
-# builds a loopback DNS server and a client natively, needs tigr-net (installed into a temp
-# folder with `daomai install tigr-net`), and talks only to 127.0.0.1.
+# builds a loopback DNS server and a client natively, needs tigr_net (the sibling checkout, or
+# -NetPath DIR), and talks only to 127.0.0.1.
 # Online tests are never run here; see tests/online_test.tg.
 param(
     [string]$Daomai = "daomai",
     [switch]$Native,
-    [switch]$SkipAdapter
+    [switch]$SkipAdapter,
+    [string]$NetPath = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -30,10 +31,8 @@ if (-not $SkipAdapter) {
     $work = Join-Path ([IO.Path]::GetTempPath()) ("tigr-dns-adapter-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory $work | Out-Null
     try {
-        Push-Location $work
-        & $Daomai install tigr-net | Out-Null
-        Pop-Location
-        $net = Join-Path $work "modules\tigr-net"
+        if ($NetPath -eq "") { $NetPath = Join-Path (Split-Path -Parent $root) "tigr_net" }
+        $net = $NetPath
         & $Daomai build --path . --path $net "$root\tests\loopback_server.tg" -o "$work\server.exe"
         if ($LASTEXITCODE -ne 0) { throw "server build failed" }
         & $Daomai build --path . --path $net "$root\tests\test_net_adapter.tg" -o "$work\client.exe"

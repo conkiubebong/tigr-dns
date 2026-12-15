@@ -1,6 +1,6 @@
 # Network lookups
 
-`dns.net_adapter` drives the [resolver](resolver.md) with `tigr-net` sockets. Calls block until the
+`dns.net_adapter` drives the [resolver](resolver.md) with `tigr_net` sockets. Calls block until the
 lookup finishes. It calls the operating system through FFI, so build the program natively.
 
 | Function | Looks up |
@@ -41,7 +41,7 @@ daomai build lookup.tg -o lookup.exe
 Two changes:
 
 1. Import `system_resolver` from `dns.linux.system`.
-2. Select the Linux system layer of `tigr-net`: put a file named `tigr_net_sys.tg` next to your
+2. Select the Linux system layer of `tigr_net`: put a file named `tigr_net_sys.tg` next to your
    program. A local file wins over the installed module, which selects Windows.
 
 The content of `tigr_net_sys.tg`:

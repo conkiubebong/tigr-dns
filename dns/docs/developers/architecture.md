@@ -3,7 +3,7 @@
 ```mermaid
 flowchart TD
     app[Your program] --> adapter[net_adapter]
-    adapter --> net[tigr-net]
+    adapter --> net[tigr_net]
     adapter --> resolver
     app --> system[windows.system / linux.system]
     system --> config
