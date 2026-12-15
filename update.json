@@ -1,6 +1,10 @@
 {
   "name": "tigr_dns",
   "description": "DNS for Tigr: sans-IO message codec, stub resolver state machine, hosts and resolv.conf, system config.",
+  "summary": "DNS message codec, stub resolver state machine, hosts and resolv.conf parsing, system config readers and a UDP/TCP adapter over tigr_net.",
+  "domain": "networking",
+  "use_when": "Build, parse or resolve DNS queries; the core is sans-IO and only the adapter needs tigr_net.",
+  "keywords": ["dns", "resolver", "resolv.conf", "hosts", "udp", "edns", "name resolution", "query"],
   "latest": "v0.2.0",
   "versions": {
     "v0.1.0": {

@@ -1,6 +1,6 @@
 """ONLINE TEST: real lookups against public resolvers. Not part of the normal test run.
 
-    daomai build --path . --path <tigr-net folder> tests/online_test.tg -o online.exe
+    daomai build --path . --path <tigr_net folder> tests/online_test.tg -o online.exe
     online.exe --online
 
 Without `--online` the program does nothing. With it, the program sends ordinary lookups
@@ -41,7 +41,7 @@ def main() -> int:
             print(tag, "example.com ->", ",".join(res.addresses))
             mx: LookupResult = resolve_type(r, "iana.org", 15)
             c.equal_int(mx.status, STATUS_OK, tag + ": iana.org MX (" + mx.error + ")")
-            nx: LookupResult = resolve_host(r, "this-name-does-not-exist-tigr-dns.example.com")
+            nx: LookupResult = resolve_host(r, "this-name-does-not-exist-tigr_dns.example.com")
             c.check(is_not_found(nx.status), tag + ": not found for a name that cannot exist (got " + nx.error + ")")
             again: LookupResult = resolve_host(r, "example.com")
             c.check(again.from_cache or use_tcp or again.queries_sent > 0, tag + ": second lookup completes")

@@ -1,4 +1,4 @@
-// Scenario recorder for tigr-dns: a miekg/dns (BSD-3-Clause) test server plus the Go
+// Scenario recorder for tigr_dns: a miekg/dns (BSD-3-Clause) test server plus the Go
 // standard library resolver as the client.
 //
 // For every scenario it writes the resolv.conf and hosts file the Go resolver will read
@@ -15,7 +15,7 @@
 //	r ok|err TEXT
 //	end
 //
-// The Tigr tests replay the recorded server replies to the tigr-dns state machine and
+// The Tigr tests replay the recorded server replies to the tigr_dns state machine and
 // require the same sequence of queries and the same outcome as the Go resolver.
 package main
 

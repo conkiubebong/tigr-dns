@@ -1,4 +1,4 @@
-//! Golden decoder for tigr-dns using hickory-proto (MIT OR Apache-2.0).
+//! Golden decoder for tigr_dns using hickory-proto (MIT OR Apache-2.0).
 //!
 //! `dnsgolden cases FILE` reads `case NAME` / `hex HEX` pairs (the Go corpus),
 //! decodes each with hickory-proto, prints the decoded fields and hickory's own

@@ -1,4 +1,4 @@
-"""Blocking UDP and TCP driver for the resolver state machine, over tigr-net.
+"""Blocking UDP and TCP driver for the resolver state machine, over tigr_net.
 
     from dns.windows.system import system_resolver     # or dns.linux.system
     from dns.net_adapter import resolve_host, run_lookup
@@ -8,8 +8,8 @@
     if result.status == 0:
         print(result.addresses)
 
-Needs a native build (sockets are FFI). The program chooses the tigr-net system
-layer as described in tigr-net's README; this module imports only `tigr_net`.
+Needs a native build (sockets are FFI). The program chooses the tigr_net system
+layer as described in tigr_net's README; this module imports only `tigr_net`.
 
 Each query uses a fresh connected UDP socket, so the kernel drops datagrams from
 any other address and the OS picks a new source port per query (RFC 5452). The

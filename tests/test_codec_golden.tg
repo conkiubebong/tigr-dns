@@ -16,7 +16,7 @@ def join(lines: list[str]) -> str:
 def norm_go(lines: list[str]) -> list[str]:
     """Undo two Go print quirks for RFC 3597 types: `CLASS1` for IN and lower-case hex.
 
-    BIND and dig print `IN` and upper-case hex (RFC 3597 section 5); so does tigr-dns.
+    BIND and dig print `IN` and upper-case hex (RFC 3597 section 5); so does tigr_dns.
     """
     out: list[str] = []
     for line in lines:
@@ -96,9 +96,9 @@ def check_malformed(c: Counter, dirpath: str) -> None:
 
 
 def _expected_when_split(name: str) -> bool:
-    """Packets on which Go and Rust disagree: the documented decision of tigr-dns.
+    """Packets on which Go and Rust disagree: the documented decision of tigr_dns.
 
-    tigr-dns is strict, like hickory-proto, because a stub resolver must not
+    tigr_dns is strict, like hickory-proto, because a stub resolver must not
     act on a packet it cannot fully account for: counts larger than the data,
     forward pointers and zero-length A/MX/SOA data are all errors. It follows
     Go and not Rust in rejecting an EDNS option that runs past the OPT rdata,
@@ -111,9 +111,9 @@ def _expected_when_split(name: str) -> bool:
 def check_mutants(c: Counter, dirpath: str) -> None:
     """1200 corrupted variants of the corpus (tests/golden/go/main.go `mutants`), judged by Go and Rust.
 
-    Where Go and Rust agree, tigr-dns agrees. Where they differ (230 packets) tigr-dns sides
+    Where Go and Rust agree, tigr_dns agrees. Where they differ (230 packets) tigr_dns sides
     with Rust, the stricter one, in 213 and accepts in 17: those are zero-length or oddly typed
-    records of a type tigr-dns keeps as opaque RFC 3597 data but hickory parses or refuses.
+    records of a type tigr_dns keeps as opaque RFC 3597 data but hickory parses or refuses.
     """
     both_ok: int = 0
     both_err: int = 0

@@ -1,4 +1,4 @@
-//! Local test DNS server for tigr-dns built on hickory-proto (MIT OR Apache-2.0).
+//! Local test DNS server for tigr_dns built on hickory-proto (MIT OR Apache-2.0).
 //!
 //! `dnsrustserver ADDR` serves a fixed zone over UDP and TCP on ADDR (a loopback
 //! address and port). It answers like a small recursive resolver: CNAME chains are

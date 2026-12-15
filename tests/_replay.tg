@@ -2,7 +2,7 @@
 
 A transcript is a list of `QEvent`: a query a real client sent and the exact reply
 bytes a real server returned (`-` when the server stayed silent). `drive` runs a
-tigr-dns `Lookup` to completion by answering each query it emits from the matching
+tigr_dns `Lookup` to completion by answering each query it emits from the matching
 recorded event, and reports the queries it sent.
 """
 

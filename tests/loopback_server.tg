@@ -2,7 +2,7 @@
 
     loopback_server.exe 15399
 
-Built from the tigr-dns codec and tigr-net. It answers a few fixed names, truncates
+Built from the tigr_dns codec and tigr_net. It answers a few fixed names, truncates
 big UDP answers, stays silent for `slow.test`, and exits when asked for `quit.test`.
 It binds 127.0.0.1 only.
 """

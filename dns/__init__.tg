@@ -1,4 +1,4 @@
-"""tigr-dns: sans-IO DNS message codec and stub resolver for Tigr.
+"""tigr_dns: sans-IO DNS message codec and stub resolver for Tigr.
 
     from dns import new_query, pack_message, parse_message
     from dns import ResolverConfig, Resolver, lookup_host, next_action

@@ -1,4 +1,4 @@
-"""Shared helpers for the tigr-dns tests: tiny check counter, hex, golden loader."""
+"""Shared helpers for the tigr_dns tests: tiny check counter, hex, golden loader."""
 
 import fs
 import sys

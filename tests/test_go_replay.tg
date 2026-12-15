@@ -1,4 +1,4 @@
-"""Replay the Go resolver's recorded conversations through the tigr-dns state machine.
+"""Replay the Go resolver's recorded conversations through the tigr_dns state machine.
 
 tests/golden/transcripts/go_*.txt were recorded by tests/golden/scenarios (the Go
 standard library resolver against a miekg/dns server, in a private network

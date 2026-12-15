@@ -1,4 +1,4 @@
-// Golden corpus generator for tigr-dns using github.com/miekg/dns (BSD-3-Clause).
+// Golden corpus generator for tigr_dns using github.com/miekg/dns (BSD-3-Clause).
 //
 // It builds a fixed set of messages with the Go library, packs them (with
 // compression), and prints for each: the wire bytes in hex, header fields and

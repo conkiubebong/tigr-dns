@@ -28,7 +28,7 @@ foreach ($t in $pure) {
 }
 
 if (-not $SkipAdapter) {
-    $work = Join-Path ([IO.Path]::GetTempPath()) ("tigr-dns-adapter-" + [Guid]::NewGuid().ToString("N"))
+    $work = Join-Path ([IO.Path]::GetTempPath()) ("tigr_dns-adapter-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory $work | Out-Null
     try {
         if ($NetPath -eq "") { $NetPath = Join-Path (Split-Path -Parent $root) "tigr_net" }
